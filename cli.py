@@ -1,0 +1,208 @@
+"""CLI entrypoint for youtube_channel_discoverer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Optional, Sequence
+
+from .config import (
+    DEFAULT_LINK_SAVER_URL,
+    DEFAULT_REVIEW_HOST,
+    DEFAULT_REVIEW_PORT,
+    DiscoverConfig,
+)
+from .db import DiscoveryDB
+from .review_server import run_review_server
+from .runner import run_batch, run_discover, run_enrich, run_keyword_search, run_visual_check, seed_all
+from .sync_client import export_candidates_csv_bytes, export_candidates_json, sync_channels_to_link_saver
+from .youtube_client import YouTubeDiscoveryClient
+
+
+def _print_stats(db: DiscoveryDB) -> None:
+    s = db.stats()
+    print(json.dumps(s, ensure_ascii=False, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="YouTube 频道持续发现、规格探测与复核入库工具")
+    p.add_argument("--db-path", type=Path, default=None, help="discovery.db 路径")
+    p.add_argument("--links-db", type=Path, default=None, help="只读 youtube_link_saver links.db 路径")
+    p.add_argument("--cookie-file", type=Path, default=None, help="cookies.txt 路径（默认 youtube_tools/data/cookies.txt）")
+    p.add_argument("--no-cookies", action="store_true", help="不使用登录态（匿名访问）")
+    p.add_argument("--proxy", default=None, help="代理地址（默认 http://127.0.0.1:7897，传空串禁用）")
+    p.add_argument("--link-saver-url", default=DEFAULT_LINK_SAVER_URL, help="youtube_link_saver 地址")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp_seed = sub.add_parser("seed", help="从 links.db（只读）、source.xlsx、search_key_words.md 导入种子")
+    sp_seed.add_argument("--offline", action="store_true", help="仅导入本地文件，不联网展开频道/播放列表")
+    sp_seed.add_argument("--seed-videos", type=int, default=3, help="每个种子频道抽几条代表视频入队")
+
+    sp_search = sub.add_parser("search", help="按多语种关键词矩阵或自定义词搜索视频入队")
+    sp_search.add_argument("--query", default="", help="指定单个搜索词")
+    sp_search.add_argument("--kind", choices=("conversation", "object_interaction"), default="object_interaction")
+    sp_search.add_argument("--lang", choices=("zh", "en", "ja", "fr", "de"), default="zh")
+    sp_search.add_argument("--limit", type=int, default=15)
+    sp_search.add_argument("--force", action="store_true", help="忽略已跑记录重搜")
+
+    sp_disc = sub.add_parser("discover", help="从优先级队列抓取观看页右侧推荐并扩展频道图谱")
+    sp_disc.add_argument("--max-videos", type=int, default=20)
+    sp_disc.add_argument("--max-depth", type=int, default=3)
+    sp_disc.add_argument("--continuations", type=int, default=1)
+    sp_disc.add_argument("--kind", default="")
+    sp_disc.add_argument("--lang", default="")
+
+    sp_enrich = sub.add_parser("enrich", help="拉取频道视频列表并执行 Tier-1 打分 + 可选 Tier-2 规格探测")
+    sp_enrich.add_argument("--limit", type=int, default=30)
+    sp_enrich.add_argument("--no-probe-specs", action="store_true")
+    sp_enrich.add_argument("--kind", default="")
+    sp_enrich.add_argument("--lang", default="")
+
+    sp_batch = sub.add_parser("run-batch", help="一键执行：导种 → 补种 → 扩图 → 初筛 → 1080p/24fps 探测")
+    sp_batch.add_argument("--target", type=int, default=100, help="目标达标候选频道数")
+    sp_batch.add_argument("--max-watch-requests", type=int, default=220)
+    sp_batch.add_argument("--max-enrich", type=int, default=320)
+    sp_batch.add_argument("--min-delay", type=float, default=1.5)
+    sp_batch.add_argument("--max-delay", type=float, default=3.0)
+
+    sp_rev = sub.add_parser("review", help="启动本机复核 Web 页面（默认 127.0.0.1:8768）")
+    sp_rev.add_argument("--host", default=DEFAULT_REVIEW_HOST)
+    sp_rev.add_argument("--port", type=int, default=DEFAULT_REVIEW_PORT)
+
+    sp_vis = sub.add_parser("visual-check", help="对候选频道做免整片下载的视觉初筛（无切镜/固定机位/前景人数）")
+    sp_vis.add_argument("--limit", type=int, default=20)
+    sp_vis.add_argument("--all-enriched", action="store_true", help="不只筛 spec_pass 频道")
+    sp_vis.add_argument("--force", action="store_true", help="重新检测已有 visual_status 的频道")
+    sp_vis.add_argument("--kind", default="")
+    sp_vis.add_argument("--lang", default="")
+    sp_vis.add_argument("--keys", default="", help="逗号分隔的 canonical_key 列表，精确指定复核频道")
+    sp_vis.add_argument("--windows", type=int, default=3)
+    sp_vis.add_argument("--segs-per-window", type=int, default=3)
+
+    sp_sync = sub.add_parser("sync", help="将已批准（中/英）和人工排除项同步到 8767")
+    sp_sync.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("stats", help="查看当前发现库统计与象限分布")
+
+    sp_exp = sub.add_parser("export", help="导出候选频道 CSV 或 JSON")
+    sp_exp.add_argument("--format", choices=("csv", "json"), default="csv")
+    sp_exp.add_argument("--output", type=Path, required=True)
+    sp_exp.add_argument("--state", default="")
+    sp_exp.add_argument("--spec-status", default="")
+    sp_exp.add_argument("--visual-status", default="")
+    sp_exp.add_argument("--include-links-db", action="store_true")
+
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = DiscoverConfig.from_env(
+        proxy=args.proxy,
+        discovery_db_path=args.db_path,
+        links_db_path=args.links_db,
+        cookie_file=args.cookie_file,
+        link_saver_url=args.link_saver_url,
+        use_cookies=not args.no_cookies,
+    )
+
+    if args.command == "review":
+        return run_review_server(
+            cfg.discovery_db_path,
+            link_saver_url=cfg.link_saver_url,
+            thumbs_dir=cfg.visual_thumbs_dir,
+            host=args.host,
+            port=args.port,
+        )
+
+    with DiscoveryDB(cfg.discovery_db_path) as db:
+        if args.command == "stats":
+            _print_stats(db)
+            return 0
+        if args.command == "sync":
+            summary = sync_channels_to_link_saver(db, cfg.link_saver_url, dry_run=args.dry_run)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "export":
+            if args.format == "csv":
+                data = export_candidates_csv_bytes(
+                    db,
+                    state=args.state,
+                    spec_status=args.spec_status,
+                    visual_status=args.visual_status,
+                    exclude_links_db=not args.include_links_db,
+                )
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_bytes(data)
+            else:
+                export_candidates_json(
+                    db,
+                    args.output,
+                    state=args.state,
+                    spec_status=args.spec_status,
+                    visual_status=args.visual_status,
+                    exclude_links_db=not args.include_links_db,
+                )
+            print(f"[导出] 已写入 {args.output}")
+            return 0
+
+        if args.command == "seed" and args.offline:
+            seed_all(db, cfg, client=None, expand_playlists=False, seed_channel_videos=0)
+            _print_stats(db)
+            return 0
+
+        if args.command == "discover":
+            cfg.max_depth = args.max_depth
+            cfg.max_continuations = args.continuations
+        elif args.command == "run-batch":
+            cfg.target_candidates = args.target
+            cfg.max_watch_requests_per_batch = args.max_watch_requests
+            cfg.max_enrich_per_batch = args.max_enrich
+            cfg.min_delay_sec = args.min_delay
+            cfg.max_delay_sec = args.max_delay
+
+        with YouTubeDiscoveryClient(cfg) as client:
+            if args.command == "seed":
+                seed_all(db, cfg, client=client, seed_channel_videos=args.seed_videos)
+            elif args.command == "search":
+                qs = [(args.query, args.kind, args.lang)] if args.query else None
+                res = run_keyword_search(db, client, cfg, queries=qs, limit_per_query=args.limit, force=args.force)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.command == "discover":
+                res = run_discover(db, client, cfg, max_videos=args.max_videos, content_kind=args.kind, language=args.lang)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.command == "enrich":
+                res = run_enrich(
+                    db,
+                    client,
+                    cfg,
+                    limit=args.limit,
+                    probe_specs=not args.no_probe_specs,
+                    content_kind=args.kind,
+                    language=args.lang,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.command == "visual-check":
+                key_list = [k.strip() for k in str(args.keys or "").split(",") if k.strip()] or None
+                res = run_visual_check(
+                    db,
+                    client,
+                    cfg,
+                    limit=args.limit,
+                    only_spec_pass=not args.all_enriched,
+                    force=args.force,
+                    content_kind=args.kind,
+                    language=args.lang,
+                    keys=key_list,
+                    num_windows=args.windows,
+                    segs_per_window=args.segs_per_window,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.command == "run-batch":
+                summary = run_batch(db, client, cfg, target=args.target)
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                return 2 if summary.get("circuit_broken") else 0
+            _print_stats(db)
+    return 0

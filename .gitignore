@@ -1,0 +1,22 @@
+# Runtime data, local SQLite DBs, thumbnails, and exported spreadsheets
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.csv
+*.json
+visual_thumbs/
+
+# Secrets / auth state (never commit)
+cookies.txt
+auth_state.json
+*.env
+
+# Python / tests / macOS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
