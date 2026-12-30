@@ -59,6 +59,13 @@ class VisualThresholds:
     obj_min_eq1_ratio: float = 0.70
     obj_max_ge2_ratio: float = 0.10
 
+    # Static avatar / frozen 2D/AI illustration filter (face-ROI temporal diff over ~0.5s)
+    face_motion_gap_sec: float = 0.5
+    min_face_motion_mad: float = 1.6
+    min_face_active_ratio: float = 0.04
+    face_motion_pixel_diff: float = 6.0
+    min_face_motion_pairs: int = 3
+
 
 @dataclass
 class FaceBox:
@@ -103,6 +110,9 @@ class SegmentVisualResult:
     passed: bool
     mid_frame_idx: int
     mid_faces: list[FaceBox] = field(default_factory=list)
+    face_motion_mad: float = -1.0
+    face_motion_active: float = -1.0
+    static_avatar_suspected: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +128,9 @@ class SegmentVisualResult:
             "person_ok": self.person_ok,
             "person_note": self.person_note,
             "split_screen_suspected": self.split_screen_suspected,
+            "face_motion_mad": round(self.face_motion_mad, 3),
+            "face_motion_active": round(self.face_motion_active, 4),
+            "static_avatar_suspected": self.static_avatar_suspected,
             "passed": self.passed,
         }
 
@@ -605,6 +618,65 @@ def detect_split_screen(frames: Sequence[np.ndarray]) -> bool:
     return _has_locked_cluster(vert_positions) or _has_locked_cluster(horiz_positions)
 
 
+def measure_face_motion(
+    frames: Sequence[np.ndarray],
+    fg_boxes_by_idx: dict[int, list[tuple[float, float, float, float]]],
+    *,
+    thresholds: VisualThresholds = VisualThresholds(),
+) -> tuple[float, float, bool]:
+    """Measure temporal pixel motion inside foreground face ROIs over ~0.5s gaps.
+
+    Detects frozen 2D cartoon / AI static illustration podcasts and static PPT portraits
+    where background stability scores 100 yet faces show virtually zero real movement.
+    Returns (mad_p75, active_ratio_p75, static_avatar_suspected).
+    """
+    gap = max(1, int(round(thresholds.decode_fps * thresholds.face_motion_gap_sec)))
+    if len(frames) <= gap:
+        return -1.0, -1.0, False
+
+    mads: list[float] = []
+    actives: list[float] = []
+    gray_cache: dict[int, np.ndarray] = {}
+
+    def _get_gray(idx: int) -> np.ndarray:
+        g = gray_cache.get(idx)
+        if g is None:
+            g = cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gray_cache[idx] = g
+        return g
+
+    for i in sorted(fg_boxes_by_idx.keys()):
+        j = i + gap
+        if j >= len(frames):
+            continue
+        boxes = fg_boxes_by_idx[i]
+        if not boxes:
+            continue
+        g0 = _get_gray(i)
+        g1 = _get_gray(j)
+        diff = np.abs(g1 - g0)
+        h, w = diff.shape
+        for x, y, bw, bh in boxes:
+            x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
+            x1, y1 = min(w, int(round(x + bw))), min(h, int(round(y + bh)))
+            roi = diff[y0:y1, x0:x1]
+            if roi.size < 100:
+                continue
+            mads.append(float(np.mean(roi)))
+            actives.append(float(np.mean(roi > thresholds.face_motion_pixel_diff)))
+
+    if len(mads) < thresholds.min_face_motion_pairs:
+        return -1.0, -1.0, False
+
+    mad_p75 = float(np.percentile(mads, 75))
+    act_p75 = float(np.percentile(actives, 75))
+    is_static_avatar = (
+        mad_p75 < thresholds.min_face_motion_mad
+        and act_p75 < thresholds.min_face_active_ratio
+    )
+    return mad_p75, act_p75, is_static_avatar
+
+
 def _evaluate_person_counts(
     face_counts: list[int],
     target_kind: str,
@@ -693,6 +765,7 @@ def analyze_continuous_window(
         stride = max(1, int(round(thresholds.decode_fps / max(0.5, thresholds.face_sample_fps))))
         face_counts: list[int] = []
         face_boxes_by_rel: dict[int, list[tuple[float, float, float, float]]] = {}
+        fg_boxes_by_sample: dict[int, list[tuple[float, float, float, float]]] = {}
         last_boxes: list[tuple[float, float, float, float]] = []
         mid_rel = len(sub_frames) // 2
         mid_faces: list[FaceBox] = []
@@ -707,6 +780,7 @@ def analyze_continuous_window(
                 fg = [fb for fb in fboxes if fb.is_foreground]
                 if rel_i % stride == 0:
                     face_counts.append(len(fg))
+                    fg_boxes_by_sample[rel_i] = [(fb.x, fb.y, fb.w, fb.h) for fb in fg]
                 if rel_i == mid_rel:
                     mid_faces = fboxes
                 last_boxes = [(fb.x, fb.y, fb.w, fb.h) for fb in fboxes]
@@ -719,8 +793,16 @@ def analyze_continuous_window(
             thresholds=thresholds,
         )
         person_ok, person_note, p50, r0, r1, r2 = _evaluate_person_counts(face_counts, target_kind, thresholds)
+        face_mad, face_active, static_avatar = measure_face_motion(
+            sub_frames,
+            fg_boxes_by_sample,
+            thresholds=thresholds,
+        )
+        if static_avatar:
+            person_ok = False
+            person_note = f"static_avatar(人脸帧差{face_mad:.2f},活跃像素{face_active:.1%})"
         split_suspected = detect_split_screen(sub_frames) if target_kind == "conversation" else False
-        passed = stability.is_static and person_ok
+        passed = stability.is_static and person_ok and (not static_avatar)
         seg_res = SegmentVisualResult(
             start_sec=start_offset_sec + float(sub_times[0]),
             end_sec=start_offset_sec + float(sub_times[-1]),
@@ -737,6 +819,9 @@ def analyze_continuous_window(
             passed=passed,
             mid_frame_idx=s_idx + mid_rel,
             mid_faces=mid_faces,
+            face_motion_mad=face_mad,
+            face_motion_active=face_active,
+            static_avatar_suspected=static_avatar,
         )
         segments.append(seg_res)
         if passed:
@@ -749,7 +834,14 @@ def analyze_continuous_window(
 
     if best_seg is not None:
         fg_n = sum(1 for fb in best_seg.mid_faces if fb.is_foreground)
-        tag = "OK" if best_seg.passed else ("UNST" if not best_seg.stability.is_static else "FACE")
+        if best_seg.passed:
+            tag = "OK"
+        elif best_seg.static_avatar_suspected:
+            tag = "STAT"
+        elif not best_seg.stability.is_static:
+            tag = "UNST"
+        else:
+            tag = "FACE"
         label = f"{tag} st={best_seg.stability.static_score:.0f} f={fg_n} cut={len(cuts)} {best_seg.duration_sec:.1f}s"
         if best_seg.split_screen_suspected:
             label += " SPLIT?"

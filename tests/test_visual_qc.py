@@ -206,3 +206,55 @@ def test_probe_channel_visual_early_exit_passes_on_single_clean_segment(tmp_path
     assert summary.visual_status == "pass"
     assert summary.clean_segments_count == 1
     assert calls == [("vid_one", 1)]
+
+
+def test_measure_face_motion_rejects_static_avatar_and_allows_real_motion():
+    from youtube_channel_discoverer.visual_qc import analyze_continuous_window, measure_face_motion
+
+    base = _textured_bg(seed=33)
+    cv2.rectangle(base, (120, 60), (200, 150), (190, 195, 220), -1)
+    cv2.rectangle(base, (280, 60), (360, 150), (185, 190, 215), -1)
+    fboxes = [(120.0, 60.0, 80.0, 90.0), (280.0, 60.0, 80.0, 90.0)]
+
+    # Frozen 2D/AI illustration with slight H.264 compression shimmer (+/- 1 gray level)
+    rng = np.random.default_rng(7)
+    static_frames = [
+        np.clip(base.astype(np.int16) + rng.integers(-1, 2, size=base.shape), 0, 255).astype(np.uint8)
+        for _ in range(60)
+    ]
+    fg_map = {i: fboxes for i in range(0, 60, 5)}
+    mad_s, act_s, is_static_s = measure_face_motion(static_frames, fg_map)
+    assert is_static_s is True
+    assert mad_s < 1.6
+    assert act_s < 0.04
+
+    # Real speaking face: mouth/head inside first face box moves subtly across frames
+    live_frames = []
+    for i in range(60):
+        f = base.copy()
+        shift = int(6 * np.sin(i * 0.4))
+        cv2.rectangle(f, (135 + shift, 85), (185 + shift, 130), (120, 100, 110), -1)
+        live_frames.append(f)
+    mad_l, act_l, is_static_l = measure_face_motion(live_frames, fg_map)
+    assert is_static_l is False
+    assert mad_l > 5.0
+    assert act_l > 0.04
+
+    # End-to-end inside analyze_continuous_window: static avatar segment must NOT pass!
+    class _TwoFaceStub:
+        def detect(self, _frame):
+            return [
+                (120.0, 60.0, 80.0, 90.0, 0.96),
+                (280.0, 60.0, 80.0, 90.0, 0.95),
+            ]
+
+    times = [i / 10.0 for i in range(60)]
+    w_static = analyze_continuous_window(static_frames, times, target_kind="conversation", detector=_TwoFaceStub())  # type: ignore[arg-type]
+    assert w_static.clean_segments_count == 0
+    assert w_static.uncut_segments[0].static_avatar_suspected is True
+    assert w_static.best_frame_label.startswith("STAT ")
+
+    w_live = analyze_continuous_window(live_frames, times, target_kind="conversation", detector=_TwoFaceStub())  # type: ignore[arg-type]
+    assert w_live.clean_segments_count == 1
+    assert w_live.uncut_segments[0].static_avatar_suspected is False
+    assert w_live.best_frame_label.startswith("OK ")
