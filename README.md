@@ -23,8 +23,8 @@
 # 一键挖首批 100 个达标候选频道（写入 youtube_channel_discoverer/data/discovery.db）
 python3 -m youtube_channel_discoverer run-batch --target 100
 
-# 启动本地复核页面（默认 http://127.0.0.1:8768/）
-python3 -m youtube_channel_discoverer review
+# 启动本地视觉快筛与复核台（默认 http://127.0.0.1:8768/，加 --open 自动打开浏览器）
+python3 -m youtube_channel_discoverer review --open
 
 # 查看统计
 python3 -m youtube_channel_discoverer stats

@@ -91,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev = sub.add_parser("review", help="启动本机复核 Web 页面（默认 127.0.0.1:8768）")
     sp_rev.add_argument("--host", default=DEFAULT_REVIEW_HOST)
     sp_rev.add_argument("--port", type=int, default=DEFAULT_REVIEW_PORT)
+    sp_rev.add_argument("--open", dest="open_browser", action="store_true", help="启动后自动用默认浏览器打开复核页")
 
     sp_thumb = sub.add_parser("thumb-screen", help="极速 3 帧预筛（i.ytimg.com/vi/<id>/hq{1,2,3}.jpg + YuNet，零 yt-dlp）")
     sp_thumb.add_argument("--limit", type=int, default=200)
@@ -188,6 +189,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cfg.discovery_db_path,
             link_saver_url=cfg.link_saver_url,
             thumbs_dir=cfg.visual_thumbs_dir,
+            proxy=cfg.proxy,
+            user_agent=cfg.user_agent,
+            open_browser=bool(getattr(args, "open_browser", False)),
             host=args.host,
             port=args.port,
         )

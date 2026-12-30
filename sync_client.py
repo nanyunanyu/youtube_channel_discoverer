@@ -211,9 +211,12 @@ def export_candidates_csv_bytes(
     language: str = "",
     spec_status: str = "",
     visual_status: str = "",
+    thumb_status: str = "",
+    quality_tier: str = "",
     min_score: float = 0.0,
     min_cooccur: int = 0,
     exclude_links_db: bool = True,
+    only_links_db: bool = False,
     query: str = "",
 ) -> bytes:
     rows = db.list_channels(
@@ -222,9 +225,12 @@ def export_candidates_csv_bytes(
         language=language,
         spec_status=spec_status,
         visual_status=visual_status,
+        thumb_status=thumb_status,
+        quality_tier=quality_tier,
         min_score=min_score,
         min_cooccur=min_cooccur,
         exclude_links_db=exclude_links_db,
+        only_links_db=only_links_db,
         query=query,
         limit=None,
     )

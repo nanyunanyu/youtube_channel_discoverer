@@ -1301,14 +1301,19 @@ class DiscoveryDB:
         language: str = "",
         spec_status: str = "",
         visual_status: str = "",
+        thumb_status: str = "",
+        quality_tier: str = "",
         min_score: float = 0.0,
         min_cooccur: int = 0,
         exclude_links_db: bool = False,
+        only_links_db: bool = False,
         query: str = "",
     ) -> tuple[str, list[Any]]:
         clauses = ["1=1"]
         args: list[Any] = []
-        if exclude_links_db:
+        if only_links_db:
+            clauses.append("in_links_db = 1")
+        elif exclude_links_db:
             clauses.append("in_links_db = 0")
         if state:
             clauses.append("state = ?")
@@ -1319,12 +1324,33 @@ class DiscoveryDB:
         if language:
             clauses.append("language_guess = ?")
             args.append(language)
-        if spec_status:
+        if spec_status == "unknown":
+            clauses.append("spec_check_status IN ('unknown', '')")
+        elif spec_status:
             clauses.append("spec_check_status = ?")
             args.append(spec_status)
-        if visual_status:
+        if visual_status == "unknown":
+            clauses.append("visual_status IN ('unknown', '')")
+        elif visual_status:
             clauses.append("visual_status = ?")
             args.append(visual_status)
+        if thumb_status == "unknown":
+            clauses.append("thumb_screen_status IN ('unknown', '')")
+        elif thumb_status:
+            clauses.append("thumb_screen_status = ?")
+            args.append(thumb_status)
+        priority_expr = "(visual_status = 'pass' OR (thumb_screen_status = 'pass' AND visual_status != 'fail'))"
+        if quality_tier == "priority":
+            clauses.append(priority_expr)
+        elif quality_tier == "borderline":
+            clauses.append(
+                f"(NOT {priority_expr} AND "
+                "(visual_status = 'borderline' OR (thumb_screen_status = 'borderline' AND visual_status IN ('unknown', '', 'error'))))"
+            )
+        elif quality_tier == "fail":
+            clauses.append("(visual_status = 'fail' OR (thumb_screen_status = 'fail' AND visual_status NOT IN ('pass', 'borderline')))")
+        elif quality_tier == "unchecked":
+            clauses.append("(visual_status IN ('unknown', '', 'error') AND thumb_screen_status IN ('unknown', '', 'error'))")
         if min_score > 0:
             clauses.append("relevance_score >= ?")
             args.append(float(min_score))
@@ -1354,11 +1380,15 @@ class DiscoveryDB:
         language: str = "",
         spec_status: str = "",
         visual_status: str = "",
+        thumb_status: str = "",
+        quality_tier: str = "",
         min_score: float = 0.0,
         min_cooccur: int = 0,
         exclude_links_db: bool = False,
+        only_links_db: bool = False,
         query: str = "",
         limit: Optional[int] = 200,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         where, args = self._build_channel_where(
             state=state,
@@ -1366,20 +1396,27 @@ class DiscoveryDB:
             language=language,
             spec_status=spec_status,
             visual_status=visual_status,
+            thumb_status=thumb_status,
+            quality_tier=quality_tier,
             min_score=min_score,
             min_cooccur=min_cooccur,
             exclude_links_db=exclude_links_db,
+            only_links_db=only_links_db,
             query=query,
         )
         sql = (
             f"SELECT * FROM channels WHERE {where} "
-            "ORDER BY (CASE visual_status WHEN 'pass' THEN 0 WHEN 'borderline' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END), "
+            "ORDER BY (CASE visual_status WHEN 'pass' THEN 0 WHEN 'borderline' THEN 1 WHEN 'unknown' THEN 2 WHEN '' THEN 2 ELSE 3 END), "
+            "(CASE thumb_screen_status WHEN 'pass' THEN 0 WHEN 'borderline' THEN 1 WHEN 'unknown' THEN 2 WHEN '' THEN 2 ELSE 3 END), "
             "(CASE WHEN spec_check_status='pass' THEN 0 ELSE 1 END), "
             "visual_score DESC, relevance_score DESC, discovered_from_count DESC, id DESC"
         )
         if limit is not None:
             sql += " LIMIT ?"
             args.append(max(1, min(int(limit), 10000)))
+            if offset > 0:
+                sql += " OFFSET ?"
+                args.append(max(0, int(offset)))
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()
         out: list[dict[str, Any]] = []
@@ -1389,7 +1426,21 @@ class DiscoveryDB:
             item["sample_titles"] = json.loads(item.get("sample_titles_json") or "[]")
             item["score_breakdown"] = json.loads(item.get("score_breakdown_json") or "{}")
             item["face_summary"] = json.loads(item.get("face_summary_json") or "{}")
+            item["thumb_face_summary"] = json.loads(item.get("thumb_face_summary_json") or "{}")
             item["visual_thumbs"] = json.loads(item.get("visual_thumbs_json") or "[]")
+            raw_vdet = json.loads(item.get("visual_details_json") or "[]")
+            item["visual_windows"] = [
+                {
+                    "video_id": str(w.get("video_id") or ""),
+                    "offset_sec": float(w.get("offset_sec") or 0.0),
+                    "dur_sec": float(w.get("dur_sec") or 0.0),
+                    "cuts": int(w.get("cuts") or 0),
+                    "clean_cnt": int(w.get("clean_cnt") or 0),
+                    "clean_sec": float(w.get("clean_sec") or 0.0),
+                }
+                for w in (raw_vdet if isinstance(raw_vdet, list) else [])
+                if isinstance(w, dict)
+            ]
             out.append(item)
         return out
 
@@ -1412,11 +1463,16 @@ class DiscoveryDB:
                   SUM(CASE WHEN in_links_db = 0 AND state = 'pending_review' AND spec_check_status = 'pass' THEN 1 ELSE 0 END) AS qualified_pending,
                   SUM(CASE WHEN in_links_db = 0 AND spec_check_status = 'pass' AND state IN ('pending_review', 'approved', 'synced') THEN 1 ELSE 0 END) AS qualified_total,
                   SUM(CASE WHEN state = 'pending_review' THEN 1 ELSE 0 END) AS pending_review,
+                  SUM(CASE WHEN in_links_db = 0 AND state = 'pending_review' THEN 1 ELSE 0 END) AS pending_review_discovered,
+                  SUM(CASE WHEN in_links_db = 0 AND state = 'pending_review' AND (visual_status = 'pass' OR (thumb_screen_status = 'pass' AND visual_status != 'fail')) THEN 1 ELSE 0 END) AS priority_pending,
+                  SUM(CASE WHEN in_links_db = 0 AND state = 'pending_review' AND NOT (visual_status = 'pass' OR (thumb_screen_status = 'pass' AND visual_status != 'fail')) AND (visual_status = 'borderline' OR (thumb_screen_status = 'borderline' AND visual_status IN ('unknown', '', 'error'))) THEN 1 ELSE 0 END) AS borderline_pending,
                   SUM(CASE WHEN state = 'approved' THEN 1 ELSE 0 END) AS approved,
                   SUM(CASE WHEN state = 'synced' THEN 1 ELSE 0 END) AS synced,
                   SUM(CASE WHEN state = 'rejected' THEN 1 ELSE 0 END) AS rejected,
+                  SUM(CASE WHEN state = 'skipped' THEN 1 ELSE 0 END) AS skipped,
                   SUM(CASE WHEN spec_check_status = 'fail' THEN 1 ELSE 0 END) AS spec_fail,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'pass' THEN 1 ELSE 0 END) AS visual_pass,
+                  SUM(CASE WHEN in_links_db = 0 AND state = 'pending_review' AND visual_status = 'pass' THEN 1 ELSE 0 END) AS visual_pass_pending,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'borderline' THEN 1 ELSE 0 END) AS visual_borderline,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'fail' THEN 1 ELSE 0 END) AS visual_fail,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'error' THEN 1 ELSE 0 END) AS visual_error,
@@ -1445,6 +1501,17 @@ class DiscoveryDB:
                 ORDER BY cnt DESC
                 """
             ).fetchall()
+            priority_quad_rows = self.conn.execute(
+                """
+                SELECT content_kind_guess AS kind, language_guess AS lang, COUNT(*) AS cnt
+                FROM channels
+                WHERE in_links_db = 0
+                  AND state IN ('pending_review', 'approved', 'synced')
+                  AND (visual_status = 'pass' OR (thumb_screen_status = 'pass' AND visual_status != 'fail'))
+                GROUP BY content_kind_guess, language_guess
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
             edge_cnt = self.conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
             seed_cnt = self.conn.execute("SELECT COUNT(*) FROM seeds").fetchone()[0]
             sample_clip_cnt = self.conn.execute("SELECT COUNT(*) FROM sample_clips").fetchone()[0]
@@ -1467,6 +1534,11 @@ class DiscoveryDB:
             k = r["kind"] or "unknown"
             l = r["lang"] or "unknown"
             by_kind_lang.setdefault(k, {})[l] = int(r["cnt"] or 0)
+        priority_by_kind_lang: dict[str, dict[str, int]] = {}
+        for r in priority_quad_rows:
+            k = r["kind"] or "unknown"
+            l = r["lang"] or "unknown"
+            priority_by_kind_lang.setdefault(k, {})[l] = int(r["cnt"] or 0)
         return {
             "seeds": int(seed_cnt or 0),
             "edges": int(edge_cnt or 0),
@@ -1480,11 +1552,16 @@ class DiscoveryDB:
                 "qualified_pending": n(ch_row, "qualified_pending"),
                 "qualified_total": n(ch_row, "qualified_total"),
                 "pending_review": n(ch_row, "pending_review"),
+                "pending_review_discovered": n(ch_row, "pending_review_discovered"),
+                "priority_pending": n(ch_row, "priority_pending"),
+                "borderline_pending": n(ch_row, "borderline_pending"),
                 "approved": n(ch_row, "approved"),
                 "synced": n(ch_row, "synced"),
                 "rejected": n(ch_row, "rejected"),
+                "skipped": n(ch_row, "skipped"),
                 "spec_fail": n(ch_row, "spec_fail"),
                 "visual_pass": n(ch_row, "visual_pass"),
+                "visual_pass_pending": n(ch_row, "visual_pass_pending"),
                 "visual_borderline": n(ch_row, "visual_borderline"),
                 "visual_fail": n(ch_row, "visual_fail"),
                 "visual_error": n(ch_row, "visual_error"),
@@ -1499,5 +1576,6 @@ class DiscoveryDB:
                 "failed": n(vid_row, "failed"),
             },
             "qualified_by_kind_lang": by_kind_lang,
+            "priority_by_kind_lang": priority_by_kind_lang,
             "top_sources": [_row_to_dict(r) or {} for r in top_sources],
         }
