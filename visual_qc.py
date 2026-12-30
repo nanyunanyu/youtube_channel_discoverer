@@ -59,6 +59,12 @@ class VisualThresholds:
     obj_min_eq1_ratio: float = 0.70
     obj_max_ge2_ratio: float = 0.10
 
+    # Stricter clear-face rules for object_interaction (blocks tiny/blurry faces, corner PiPs, food pareidolia)
+    obj_min_face_height_ratio: float = 0.11
+    obj_max_face_height_ratio: float = 0.55
+    obj_min_face_score: float = 0.88
+    obj_min_face_sharpness: float = 90.0
+
     # Static avatar / frozen 2D/AI illustration filter (face-ROI temporal diff over ~0.5s)
     face_motion_gap_sec: float = 0.5
     min_face_motion_mad: float = 1.6
@@ -550,17 +556,33 @@ def count_foreground_faces(
     detector: YuNetDetector,
     *,
     min_face_height_ratio: float = 0.06,
+    max_face_height_ratio: float = 1.0,
+    min_face_score: float = 0.0,
+    min_face_sharpness: float = 0.0,
     rel_max_face_ratio: float = 0.30,
 ) -> list[FaceBox]:
-    """Run YuNet and mark foreground participants vs tiny background passersby."""
+    """Run YuNet and mark foreground participants vs tiny/blurry/oversized false detections."""
     h = float(frame.shape[0])
     raw = detector.detect(frame)
     if not raw:
         return []
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if min_face_sharpness > 0 else None
     max_h = max(box[3] for box in raw)
     out: list[FaceBox] = []
     for x, y, w, fh, score in raw:
-        is_fg = (fh >= min_face_height_ratio * h) and (fh >= rel_max_face_ratio * max_h)
+        h_ratio = fh / max(1.0, h)
+        is_fg = (
+            (h_ratio >= min_face_height_ratio)
+            and (h_ratio <= max_face_height_ratio)
+            and (fh >= rel_max_face_ratio * max_h)
+            and (score >= min_face_score)
+        )
+        if is_fg and gray is not None:
+            x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
+            x1, y1 = min(gray.shape[1], int(round(x + w))), min(gray.shape[0], int(round(y + fh)))
+            roi = gray[y0:y1, x0:x1]
+            if roi.size < 16 or float(cv2.Laplacian(roi, cv2.CV_32F).var()) < min_face_sharpness:
+                is_fg = False
         out.append(FaceBox(x=x, y=y, w=w, h=fh, score=score, is_foreground=is_fg))
     return out
 
@@ -965,12 +987,26 @@ def analyze_continuous_window(
         last_boxes: list[tuple[float, float, float, float]] = []
         mid_rel = len(sub_frames) // 2
         mid_faces: list[FaceBox] = []
+        if target_kind == "object_interaction":
+            f_min_h = thresholds.obj_min_face_height_ratio
+            f_max_h = thresholds.obj_max_face_height_ratio
+            f_min_score = thresholds.obj_min_face_score
+            f_min_sharp = thresholds.obj_min_face_sharpness
+        else:
+            f_min_h = thresholds.min_face_height_ratio
+            f_max_h = 1.0
+            f_min_score = 0.0
+            f_min_sharp = 0.0
+
         for rel_i in range(len(sub_frames)):
             if rel_i % stride == 0 or rel_i == mid_rel:
                 fboxes = count_foreground_faces(
                     sub_frames[rel_i],
                     detector,
-                    min_face_height_ratio=thresholds.min_face_height_ratio,
+                    min_face_height_ratio=f_min_h,
+                    max_face_height_ratio=f_max_h,
+                    min_face_score=f_min_score,
+                    min_face_sharpness=f_min_sharp,
                     rel_max_face_ratio=thresholds.rel_max_face_ratio,
                 )
                 fg = [fb for fb in fboxes if fb.is_foreground]

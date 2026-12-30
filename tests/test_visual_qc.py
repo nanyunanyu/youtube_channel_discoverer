@@ -313,3 +313,67 @@ def test_pip_overlay_and_split_screen_hard_reject():
     assert w_split.clean_segments_count == 0
     assert w_split.uncut_segments[0].split_screen_suspected is True
     assert w_split.best_frame_label.startswith("SPLIT ")
+
+
+def test_object_interaction_clear_face_rules():
+    # Sharp textured frame
+    sharp_frame = _textured_bg(w=480, h=270, seed=55)
+    # Blurry frame
+    blurry_frame = cv2.GaussianBlur(sharp_frame, (21, 21), 8.0)
+
+    class _ClearFaceStub:
+        def detect(self, _frame):
+            return [(180.0, 60.0, 60.0, 72.0, 0.94)]  # h_ratio=0.267, score=0.94
+
+    class _SmallFaceStub:
+        def detect(self, _frame):
+            return [(180.0, 60.0, 20.0, 24.0, 0.94)]  # h_ratio=0.089 (<0.11)
+
+    class _PancakeStub:
+        def detect(self, _frame):
+            return [(120.0, 30.0, 150.0, 165.0, 0.87)]  # h_ratio=0.611 (>0.55), score=0.87 (<0.88)
+
+    th = VisualThresholds()
+    # Clear sharp human face passes
+    res_ok = count_foreground_faces(
+        sharp_frame,
+        _ClearFaceStub(),  # type: ignore[arg-type]
+        min_face_height_ratio=th.obj_min_face_height_ratio,
+        max_face_height_ratio=th.obj_max_face_height_ratio,
+        min_face_score=th.obj_min_face_score,
+        min_face_sharpness=th.obj_min_face_sharpness,
+    )
+    assert sum(1 for b in res_ok if b.is_foreground) == 1
+
+    # Blurry face rejected
+    res_blur = count_foreground_faces(
+        blurry_frame,
+        _ClearFaceStub(),  # type: ignore[arg-type]
+        min_face_height_ratio=th.obj_min_face_height_ratio,
+        max_face_height_ratio=th.obj_max_face_height_ratio,
+        min_face_score=th.obj_min_face_score,
+        min_face_sharpness=th.obj_min_face_sharpness,
+    )
+    assert sum(1 for b in res_blur if b.is_foreground) == 0
+
+    # Too-small face rejected for object_interaction
+    res_small = count_foreground_faces(
+        sharp_frame,
+        _SmallFaceStub(),  # type: ignore[arg-type]
+        min_face_height_ratio=th.obj_min_face_height_ratio,
+        max_face_height_ratio=th.obj_max_face_height_ratio,
+        min_face_score=th.obj_min_face_score,
+        min_face_sharpness=th.obj_min_face_sharpness,
+    )
+    assert sum(1 for b in res_small if b.is_foreground) == 0
+
+    # Oversized food/pancake pareidolia rejected
+    res_pan = count_foreground_faces(
+        sharp_frame,
+        _PancakeStub(),  # type: ignore[arg-type]
+        min_face_height_ratio=th.obj_min_face_height_ratio,
+        max_face_height_ratio=th.obj_max_face_height_ratio,
+        min_face_score=th.obj_min_face_score,
+        min_face_sharpness=th.obj_min_face_sharpness,
+    )
+    assert sum(1 for b in res_pan if b.is_foreground) == 0
