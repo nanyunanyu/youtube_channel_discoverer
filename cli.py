@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 from typing import Optional, Sequence
 
+from . import WORKSPACE_DIR
 from .config import (
     DEFAULT_LINK_SAVER_URL,
     DEFAULT_REVIEW_HOST,
@@ -14,6 +18,8 @@ from .config import (
     DiscoverConfig,
 )
 from .db import DiscoveryDB
+from .face_bank_db import VALID_NAMESPACES
+from .face_bank_extract import DEFAULT_RECOGNIZER, RECOGNIZERS
 from .review_server import run_review_server
 from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all
 from .sync_client import export_candidates_csv_bytes, export_candidates_json, sync_channels_to_link_saver
@@ -102,6 +108,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp_imp.add_argument("manifest", type=Path, help="manifest.json 路径")
     sp_imp.add_argument("--batch-name", default="")
 
+    sp_fscan = sub.add_parser("face-scan", help="扫描入库切片人脸到类别隔离人脸库并执行 15s/60s 配额判定")
+    sp_fscan.add_argument("--batch-name", default="")
+    sp_fscan.add_argument("--category", choices=("", *VALID_NAMESPACES), default="")
+    sp_fscan.add_argument("--recognizer", choices=RECOGNIZERS, default=DEFAULT_RECOGNIZER)
+    sp_fscan.add_argument("--sample-fps", type=float, default=4.0)
+    sp_fscan.add_argument("--auto-threshold", type=float, default=0.60)
+    sp_fscan.add_argument("--review-floor", type=float, default=0.35)
+    sp_fscan.add_argument("--max-cluster-sec", type=float, default=15.0)
+    sp_fscan.add_argument("--max-person-sec", type=float, default=60.0)
+    sp_fscan.add_argument("--data-dir", type=Path, default=None)
+    sp_fscan.add_argument("--reports-dir", type=Path, default=None)
+
+    sp_fstats = sub.add_parser("face-stats", help="查看类别隔离人脸库统计与时长配额摘要")
+    sp_fstats.add_argument("--category", choices=("", *VALID_NAMESPACES), default="")
+    sp_fstats.add_argument("--data-dir", type=Path, default=None)
+
+    sp_frev = sub.add_parser("face-review", help="人工复核/修正轨迹人物归属并重算配额")
+    sp_frev.add_argument("--category", choices=VALID_NAMESPACES, required=True)
+    sp_frev.add_argument("--track-id", required=True)
+    grp_frev = sp_frev.add_mutually_exclusive_group(required=True)
+    grp_frev.add_argument("--person-id", default=None)
+    grp_frev.add_argument("--new-person", action="store_true")
+    grp_frev.add_argument("--reset", action="store_true")
+    sp_frev.add_argument("--data-dir", type=Path, default=None)
+
+    sp_fexp = sub.add_parser("face-export", help="导出人物配额表、切片准入表与待复核队列 CSV/JSON")
+    sp_fexp.add_argument("--category", choices=("", *VALID_NAMESPACES), default="")
+    sp_fexp.add_argument("--data-dir", type=Path, default=None)
+    sp_fexp.add_argument("--reports-dir", type=Path, default=None)
+    sp_fexp.add_argument("--recompute", action="store_true")
+
     sp_exp = sub.add_parser("export", help="导出候选频道 CSV 或 JSON")
     sp_exp.add_argument("--format", choices=("csv", "json"), default="csv")
     sp_exp.add_argument("--output", type=Path, required=True)
@@ -132,6 +169,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             host=args.host,
             port=args.port,
         )
+
+    if args.command in {"face-scan", "face-stats", "face-review", "face-export"}:
+        from . import face_bank_cli
+
+        sub_argv: list[str] = []
+        if getattr(args, "data_dir", None) is not None:
+            sub_argv.extend(["--data-dir", str(args.data_dir)])
+        if args.command == "face-scan":
+            sub_argv.extend(
+                [
+                    "scan",
+                    "--discovery-db",
+                    str(cfg.discovery_db_path),
+                    "--batch-name",
+                    str(args.batch_name or ""),
+                    "--category",
+                    str(args.category or ""),
+                    "--recognizer",
+                    str(args.recognizer),
+                    "--sample-fps",
+                    str(args.sample_fps),
+                    "--auto-threshold",
+                    str(args.auto_threshold),
+                    "--review-floor",
+                    str(args.review_floor),
+                    "--max-cluster-sec",
+                    str(args.max_cluster_sec),
+                    "--max-person-sec",
+                    str(args.max_person_sec),
+                ]
+            )
+            if args.reports_dir is not None:
+                sub_argv.extend(["--reports-dir", str(args.reports_dir)])
+            if args.recognizer == "intel0095" and importlib.util.find_spec("openvino") is None:
+                venv_py = WORKSPACE_DIR / "face_dedup" / ".venv" / "bin" / "python"
+                if venv_py.is_file():
+                    proc = subprocess.run(
+                        [str(venv_py), "-m", "youtube_channel_discoverer.face_bank_cli", *sub_argv],
+                        cwd=str(WORKSPACE_DIR),
+                    )
+                    return int(proc.returncode)
+        elif args.command == "face-stats":
+            sub_argv.extend(["stats", "--category", str(args.category or "")])
+        elif args.command == "face-review":
+            sub_argv.extend(["review", "--category", str(args.category), "--track-id", str(args.track_id)])
+            if args.person_id is not None:
+                sub_argv.extend(["--person-id", str(args.person_id)])
+            elif args.new_person:
+                sub_argv.append("--new-person")
+            elif args.reset:
+                sub_argv.append("--reset")
+        elif args.command == "face-export":
+            sub_argv.extend(["export", "--category", str(args.category or "")])
+            if args.reports_dir is not None:
+                sub_argv.extend(["--reports-dir", str(args.reports_dir)])
+            if args.recompute:
+                sub_argv.append("--recompute")
+        return face_bank_cli.main(sub_argv)
 
     with DiscoveryDB(cfg.discovery_db_path) as db:
         if args.command == "stats":
