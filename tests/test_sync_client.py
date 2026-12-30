@@ -8,6 +8,7 @@ from pathlib import Path
 from youtube_channel_discoverer.db import DiscoveryDB
 from youtube_channel_discoverer.sync_client import (
     export_candidates_csv_bytes,
+    export_channels_xlsx,
     load_links_db_records,
     sync_channels_to_link_saver,
 )
@@ -103,3 +104,36 @@ def test_read_only_links_db_and_http_sync(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_export_channels_xlsx_deduplicates_prior_exports(tmp_path: Path):
+    import openpyxl
+
+    prior_xlsx = tmp_path / "prior.xlsx"
+    pwb = openpyxl.Workbook()
+    pws = pwb.active
+    pws.title = "工作表1"
+    pws.append(["类型", "链接", "备注"])
+    pws.append(["多人对话频道", "https://www.youtube.com/@oldconv/videos", ""])
+    pwb.save(prior_xlsx)
+
+    with DiscoveryDB(tmp_path / "d.db") as db:
+        db.upsert_channel(channel_id="UCOLD000000000000001", handle="oldconv", title="Old Conv")
+        db.save_channel_enrichment("UCOLD000000000000001", content_kind_guess="conversation", language_guess="en", relevance_score=80, passed_tier1=True)
+        db.save_channel_thumb_screen("UCOLD000000000000001", status="pass", note="ok")
+
+        db.upsert_channel(channel_id="UCNEW000000000000001", handle="newgun", title="New Gun Review")
+        db.save_channel_enrichment("UCNEW000000000000001", content_kind_guess="object_interaction", language_guess="en", relevance_score=90, passed_tier1=True)
+        db.save_channel_thumb_screen("UCNEW000000000000001", status="pass", note="ok")
+
+        out_xlsx = tmp_path / "out.xlsx"
+        res = export_channels_xlsx(db, out_xlsx, exclude_xlsx_paths=[prior_xlsx])
+        assert res["skipped_prior"] == 1
+        assert res["sheet1"] == 1
+
+        wb = openpyxl.load_workbook(out_xlsx)
+        assert wb.sheetnames == ["工作表1", "边缘候选", "已剔除(动画分屏PPT口播涉政等)"]
+        ws = wb["工作表1"]
+        assert ws["A2"].value == "物体交互频道"
+        assert ws["B2"].value == "https://www.youtube.com/@newgun/videos"
+        assert "枪械把玩" in str(ws["C2"].value)

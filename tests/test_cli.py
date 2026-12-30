@@ -34,7 +34,7 @@ class _FakeClient:
                     channel_id="UCNEWW00000000000001",
                     channel_handle="newconv",
                     channel_title="New Conv",
-                    title="Street Interview Ep 1",
+                    title="Studio Podcast Ep 1",
                     duration_sec=600,
                 ),
             ],
@@ -48,9 +48,9 @@ class _FakeClient:
             subscriber_count=12000,
             video_count_est=30,
             videos=[
-                {"video_id": "newvid00001", "title": "Street Interview: Friends in Tokyo", "duration_sec": 600},
+                {"video_id": "newvid00001", "title": "Studio Interview: Friends in Tokyo", "duration_sec": 600},
                 {"video_id": "newvid00002", "title": "Roundtable Podcast Ep 2", "duration_sec": 900},
-                {"video_id": "newvid00003", "title": "We asked strangers about travel", "duration_sec": 540},
+                {"video_id": "newvid00003", "title": "Sit down conversation with guest about travel", "duration_sec": 540},
                 {"video_id": "newvid00004", "title": "Couple Q&A conversation", "duration_sec": 480},
             ],
         )

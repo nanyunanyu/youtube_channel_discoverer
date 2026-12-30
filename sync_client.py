@@ -330,3 +330,254 @@ def export_candidates_json(db: DiscoveryDB, path: Path, **filters: Any) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps({"stats": db.stats(), "items": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
     return dest
+
+
+def _norm_channel_url(url: str) -> str:
+    u = str(url or "").strip().rstrip("/")
+    if u.endswith("/videos"):
+        u = u[:-7]
+    return u.lower()
+
+
+def _make_channel_videos_url(ch: Mapping[str, Any]) -> str:
+    h = str(ch.get("handle") or "").strip().lstrip("@")
+    cid = str(ch.get("channel_id") or "").strip()
+    if h:
+        return f"https://www.youtube.com/@{h}/videos"
+    if cid.startswith("UC"):
+        return f"https://www.youtube.com/channel/{cid}/videos"
+    base = str(ch.get("canonical_url") or "").strip().rstrip("/")
+    if base and not base.endswith("/videos"):
+        base += "/videos"
+    return base
+
+
+def _classify_object_niche(kind: str, title: str, sample_titles: Sequence[str], description: str) -> str:
+    if kind != "object_interaction":
+        return ""
+    txt = f"{title} {' '.join(str(t) for t in sample_titles)} {description[:300]}".lower()
+    if any(k in txt for k in ("gun", "rifle", "pistol", "firearm", "shotgun", "airsoft", "glock", "revolver", "tactical", "ammo", "gunsmith", "枪", "槍", "エアガン", "モデルガン", "waffen")):
+        return "枪械把玩"
+    if any(k in txt for k in ("guitar", "piano", "violin", "cello", "sax", "drum", "bass", "flute", "ukulele", "guzheng", "pipa", "erhu", "吉他", "钢琴", "鋼琴", "小提琴", "古筝", "古箏", "二胡", "琵琶", "萨克斯", "架子鼓", "ギター", "ピアノ", "バイオリン", "guitare", "gitarre", "klavier")):
+        return "单人乐器"
+    if any(k in txt for k in ("cook", "kitchen", "recipe", "chef", "bake", "baking", "bread", "做饭", "做飯", "厨房", "廚房", "美食", "料理", "烘焙", "菜", "レシピ", "cuisine", "kochen", "rezept")):
+        return "做饭烹饪"
+    return ""
+
+
+def export_channels_xlsx(
+    db: DiscoveryDB,
+    output_path: Path,
+    *,
+    exclude_xlsx_paths: Sequence[Path] = (),
+    exclude_source_xlsx: Optional[Path] = None,
+    exclude_links_db_path: Optional[Path] = None,
+    exclude_sample_clips: bool = True,
+) -> dict[str, Any]:
+    """Export 3-sheet styled Excel workbook (工作表1 / 边缘候选 / 已剔除) deduplicated against prior exports."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    all_rows = db.list_channels(exclude_links_db=False, limit=None)
+    handle_to_cid: dict[str, str] = {}
+    cid_to_handle: dict[str, str] = {}
+    for r in all_rows:
+        h = str(r.get("handle") or "").strip().lstrip("@").lower()
+        cid = str(r.get("channel_id") or "").strip().lower()
+        if h and cid:
+            handle_to_cid[h] = cid
+            cid_to_handle[cid] = h
+
+    def url_ids(u: str) -> set[str]:
+        nu = _norm_channel_url(u)
+        if not nu:
+            return set()
+        ids = {nu}
+        if "/@" in nu:
+            h = nu.split("/@", 1)[1].split("/")[0].split("?")[0]
+            if h:
+                ids.add(f"h:{h}")
+                if h in handle_to_cid:
+                    ids.add(f"c:{handle_to_cid[h]}")
+        elif "/channel/" in nu:
+            c = nu.split("/channel/", 1)[1].split("/")[0].split("?")[0]
+            if c:
+                ids.add(f"c:{c}")
+                if c in cid_to_handle:
+                    ids.add(f"h:{cid_to_handle[c]}")
+        return ids
+
+    prior_ids: set[str] = set()
+    for xp in (*exclude_xlsx_paths, *([exclude_source_xlsx] if exclude_source_xlsx else [])):
+        p = Path(xp)
+        if not p.is_file():
+            continue
+        xwb = openpyxl.load_workbook(p, read_only=True)
+        try:
+            for sname in xwb.sheetnames:
+                for row in xwb[sname].iter_rows(values_only=True):
+                    for val in row or ():
+                        if isinstance(val, str) and "youtube.com/" in val:
+                            prior_ids |= url_ids(val)
+        finally:
+            xwb.close()
+
+    if exclude_links_db_path and Path(exclude_links_db_path).is_file():
+        for lr in load_links_db_records(Path(exclude_links_db_path)):
+            if lr.get("canonical_url"):
+                prior_ids |= url_ids(str(lr["canonical_url"]))
+            if lr.get("channel_id"):
+                cid = str(lr["channel_id"]).strip().lower()
+                prior_ids.add(f"c:{cid}")
+                if cid in cid_to_handle:
+                    prior_ids.add(f"h:{cid_to_handle[cid]}")
+            if lr.get("channel_handle"):
+                h = str(lr["channel_handle"]).strip().lstrip("@").lower()
+                prior_ids.add(f"h:{h}")
+                if h in handle_to_cid:
+                    prior_ids.add(f"c:{handle_to_cid[h]}")
+
+    if exclude_sample_clips:
+        for sr in db.list_sample_clips():
+            if sr.get("channel_id"):
+                cid = str(sr["channel_id"]).strip().lower()
+                prior_ids.add(f"c:{cid}")
+                if cid in cid_to_handle:
+                    prior_ids.add(f"h:{cid_to_handle[cid]}")
+            if sr.get("channel_url"):
+                prior_ids |= url_ids(str(sr["channel_url"]))
+
+    kind_map = {"conversation": "多人对话频道", "object_interaction": "物体交互频道"}
+    sheet1_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    sheet2_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    sheet3_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    seen: set[str] = set()
+    skipped_prior = 0
+
+    for ch in all_rows:
+        if int(ch.get("in_links_db") or 0) == 1:
+            continue
+        rids: set[str] = set()
+        h = str(ch.get("handle") or "").strip().lstrip("@").lower()
+        cid = str(ch.get("channel_id") or "").strip().lower()
+        if h:
+            rids.add(f"h:{h}")
+            rids.add(f"https://www.youtube.com/@{h}")
+        if cid:
+            rids.add(f"c:{cid}")
+            rids.add(f"https://www.youtube.com/channel/{cid}")
+        if ch.get("canonical_url"):
+            rids |= url_ids(str(ch["canonical_url"]))
+        if rids & prior_ids:
+            skipped_prior += 1
+            continue
+        if rids & seen:
+            continue
+
+        kind = str(ch.get("content_kind_guess") or "").strip()
+        if kind not in kind_map:
+            continue
+        kl = kind_map[kind]
+        url = _make_channel_videos_url(ch)
+        if not url:
+            continue
+
+        state = str(ch.get("state") or "")
+        vstat = str(ch.get("visual_status") or "unknown")
+        tstat = str(ch.get("thumb_screen_status") or "unknown")
+        tnote = str(ch.get("thumb_screen_note") or "").strip()
+        vnote = str(ch.get("visual_note") or "").strip()
+        rej = str(ch.get("reject_reason") or "").strip()
+        score = float(ch.get("relevance_score") or 0.0)
+        kind_ord = 0 if kind == "conversation" else 1
+        niche = _classify_object_niche(kind, str(ch.get("title") or ""), ch.get("sample_titles") or [], str(ch.get("description") or ""))
+
+        if state == "rejected":
+            if any(tag in rej for tag in ("街头采访", "涉政", "缺乏明确物体", "手中无实物", "硬负向")):
+                seen |= rids
+                sheet3_rows.append(((0, kind_ord, -score), kl, url, rej[:60]))
+            continue
+        if state not in ("pending_review", "approved"):
+            continue
+
+        if vstat == "pass":
+            seen |= rids
+            sheet1_rows.append(((kind_ord, 0, -score), kl, url, niche))
+        elif tstat == "pass" and vstat != "fail":
+            seen |= rids
+            note = f"{niche}；3帧预筛通过(待视觉抽检)" if niche else "3帧预筛通过(待视觉抽检)"
+            sheet1_rows.append(((kind_ord, 1, -score), kl, url, note))
+        elif vstat == "borderline":
+            seen |= rids
+            note = f"{niche}；仅1段≥5s达标" if niche else "仅1段≥5s达标"
+            sheet2_rows.append(((kind_ord, 0, -score), kl, url, note))
+        elif tstat == "borderline" and vstat == "unknown":
+            seen |= rids
+            short_tn = tnote.replace("边缘", "3帧边缘") if tnote else "3帧边缘"
+            note = f"{niche}；{short_tn}" if niche else short_tn
+            sheet2_rows.append(((kind_ord, 1, -score), kl, url, note))
+        elif vstat == "fail":
+            seen |= rids
+            sheet3_rows.append(((1, kind_ord, -score), kl, url, f"视觉抽检未通过({vnote[:42]})" if vnote else "视觉抽检未通过"))
+        elif tstat == "fail":
+            seen |= rids
+            sheet3_rows.append(((2, kind_ord, -score), kl, url, f"3帧预筛剔除({tnote[:42]})" if tnote else "3帧预筛剔除"))
+
+    sheet1_rows.sort(key=lambda x: x[0])
+    sheet2_rows.sort(key=lambda x: x[0])
+    sheet3_rows.sort(key=lambda x: x[0])
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    header_fill = PatternFill(start_color="F2F6FC", end_color="F2F6FC", fill_type="solid")
+    header_font = Font(name="Arial", size=10, bold=True, color="000000")
+    body_font = Font(name="Arial", size=10, bold=False, color="000000")
+    link_font = Font(name="Arial", size=10, bold=False, underline="single", color="1155CC")
+    thin_gray = Side(style="thin", color="D9D9D9")
+    med_blue = Side(style="medium", color="2E75B6")
+    header_border = Border(left=thin_gray, right=thin_gray, top=med_blue, bottom=med_blue)
+    body_border = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+    align = Alignment(vertical="center")
+
+    def write_sheet(sheet_title: str, rows_data: Sequence[tuple[Any, str, str, str]]) -> None:
+        ws = wb.create_sheet(title=sheet_title)
+        ws.append(["类型", "链接", "备注"])
+        ws.row_dimensions[1].height = 22.0
+        for col_idx in (1, 2, 3):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.border = header_border
+            cell.alignment = align
+        for idx, (_sk, kl, url, note) in enumerate(rows_data, start=2):
+            c1 = ws.cell(row=idx, column=1, value=kl)
+            c2 = ws.cell(row=idx, column=2, value=url)
+            c3 = ws.cell(row=idx, column=3, value=note)
+            c1.font = body_font
+            c2.font = link_font
+            c2.hyperlink = url
+            c3.font = body_font
+            for c in (c1, c2, c3):
+                c.border = body_border
+                c.alignment = align
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:C{max(1, ws.max_row)}"
+        ws.column_dimensions["A"].width = 16.0
+        ws.column_dimensions["B"].width = 58.0
+        ws.column_dimensions["C"].width = 38.0
+
+    write_sheet("工作表1", sheet1_rows)
+    write_sheet("边缘候选", sheet2_rows)
+    write_sheet("已剔除(动画分屏PPT口播涉政等)", sheet3_rows)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(dest)
+    return {
+        "output": str(dest),
+        "skipped_prior": skipped_prior,
+        "sheet1": len(sheet1_rows),
+        "sheet2": len(sheet2_rows),
+        "sheet3": len(sheet3_rows),
+    }

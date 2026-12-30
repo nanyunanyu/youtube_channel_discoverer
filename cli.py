@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -22,7 +23,7 @@ from .face_bank_db import VALID_NAMESPACES
 from .face_bank_extract import DEFAULT_RECOGNIZER, RECOGNIZERS
 from .review_server import run_review_server
 from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all, seed_curated_channels
-from .sync_client import export_candidates_csv_bytes, export_candidates_json, sync_channels_to_link_saver
+from .sync_client import export_candidates_csv_bytes, export_candidates_json, export_channels_xlsx, sync_channels_to_link_saver
 from .youtube_client import YouTubeDiscoveryClient
 
 
@@ -117,7 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sync.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("stats", help="查看当前发现库统计与象限分布")
-    sub.add_parser("rescore", help="离线用新词表/新门槛重评此前因相关性分不足被拒的频道")
+    sp_rescore = sub.add_parser("rescore", help="离线用最新规则重评频道（支持同时过滤已有 pending_review 与 3 帧结果）")
+    sp_rescore.add_argument("--include-pending", action="store_true", help="同时对现有 pending_review 频道应用最新排除规则")
+    sp_rescore.add_argument("--recheck-thumbs", action="store_true", help="按最新人脸出镜阈值离线重判已存的 3 帧人脸统计")
+
+    sp_xexp = sub.add_parser("export-xlsx", help="导出带时间戳的 3 表格式 Excel（自动去重已有表格/源表/已采切片）")
+    sp_xexp.add_argument("--output", type=Path, default=None, help="输出 xlsx 路径（默认 data/discovered_channels_export_YYYYMMDD_HHMMSS.xlsx）")
+    sp_xexp.add_argument("--exclude-xlsx", type=Path, action="append", default=[], help="要排除的旧导出 xlsx（可多次传入）")
+    sp_xexp.add_argument("--no-exclude-sample-clips", action="store_true")
     sp_imp = sub.add_parser("import-clips", help="将已下载切片目录的 manifest.json 写入 sample_clips 表")
     sp_imp.add_argument("manifest", type=Path, help="manifest.json 路径")
     sp_imp.add_argument("--batch-name", default="")
@@ -251,9 +259,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps({"imported": cnt, "total_sample_clips": db.stats()["sample_clips"]}, ensure_ascii=False, indent=2))
             return 0
         if args.command == "rescore":
-            res = rescore_rejected_channels(db, cfg)
+            res = rescore_rejected_channels(
+                db,
+                cfg,
+                include_pending=bool(args.include_pending),
+                recheck_thumbs=bool(args.recheck_thumbs),
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             _print_stats(db)
+            return 0
+        if args.command == "export-xlsx":
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_p = args.output or (WORKSPACE_DIR / "data" / f"discovered_channels_export_{ts}.xlsx")
+            res = export_channels_xlsx(
+                db,
+                out_p,
+                exclude_xlsx_paths=list(args.exclude_xlsx or []),
+                exclude_source_xlsx=cfg.source_xlsx_path,
+                exclude_links_db_path=cfg.links_db_path,
+                exclude_sample_clips=not args.no_exclude_sample_clips,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.command == "sync":
             summary = sync_channels_to_link_saver(db, cfg.link_saver_url, dry_run=args.dry_run)

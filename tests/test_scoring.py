@@ -14,12 +14,12 @@ def test_detect_language_multilingual():
 
 def test_score_channel_positive_and_negative():
     good_conv = score_channel(
-        "Street Talks Studio",
+        "Studio Talks Roundtable",
         [
-            "Street Interview: What makes a good friend?",
+            "Sit down interview: What makes a good friend?",
             "Roundtable Podcast: Couples debate habits",
-            "We asked strangers about their careers",
-            "Deep conversation with two guests",
+            "Two hosts chat with guest about careers",
+            "Deep conversation with two guests in studio",
         ],
         median_dur_sec=720,
         video_count=45,
@@ -34,9 +34,9 @@ def test_score_channel_positive_and_negative():
         "木工与手冲工坊",
         [
             "手工木工制作胡桃木桌面收纳盒",
-            "手冲咖啡器具开箱测评与实测",
-            "厨房烘焙甜点制作教程",
-            "桌面改造好物拆解修理",
+            "手冲咖啡器具开箱与拆解",
+            "厨房烘焙甜点制作菜谱",
+            "工具箱拆解修理与翻新",
         ],
         median_dur_sec=600,
         video_count=30,
@@ -55,8 +55,8 @@ def test_score_channel_positive_and_negative():
     assert "硬负向词" in bad_anime.reject_reason
 
     bad_shorts = score_channel(
-        "Street Interview Clips",
-        ["Street interview #shorts", "Street interview quick clip"],
+        "Podcast Quick Clips",
+        ["Studio podcast #shorts", "Roundtable quick clip"],
         median_dur_sec=35,
         video_count=50,
     )
@@ -68,9 +68,9 @@ def test_traditional_chinese_and_new_variants_pass_tier1():
     tw_tech = score_channel(
         "蘋果爹",
         [
-            "iPad mini 一個月心得｜開箱實測體驗",
-            "新相機鏡頭對比評測｜優缺點分析",
-            "MacBook 上手使用心得與教程",
+            "iPad mini 開箱拆箱與相機對比",
+            "新相機鏡頭開箱與三腳架上手",
+            "機械鍵盤與耳機開箱拆解",
         ],
         median_dur_sec=600,
         video_count=40,
@@ -79,19 +79,74 @@ def test_traditional_chinese_and_new_variants_pass_tier1():
     assert tw_tech.content_kind == "object_interaction"
     assert tw_tech.language == "zh"
 
-    street_alt = score_channel(
-        "On the spot Korea",
+    studio_conv = score_channel(
+        "Sofa Deep Talk Podcast",
         [
-            "What Do Korean Students REALLY Think About Work?",
-            "We talk to strangers in Seoul about dating",
-            "Ask people on the spot: salary expectations",
+            "Sit down with two friends: career reflections",
+            "In conversation with our co-host about books",
+            "Face to face Q&A podcast episode 12",
         ],
         median_dur_sec=480,
         video_count=25,
     )
-    assert street_alt.passed_tier1 is True
-    assert street_alt.content_kind == "conversation"
-    assert street_alt.language == "en"
+    assert studio_conv.passed_tier1 is True
+    assert studio_conv.content_kind == "conversation"
+    assert studio_conv.language == "en"
+
+
+def test_reject_street_interview_china_politics_and_empty_hand_channels():
+    # 1. Street interviews MUST be hard-rejected
+    street_en = score_channel(
+        "On the spot Korea",
+        [
+            "Street Interview: Asking strangers about salary",
+            "Vox pop in Seoul: talk to strangers",
+            "Public interview on campus",
+        ],
+        median_dur_sec=480,
+        video_count=25,
+    )
+    assert street_en.passed_tier1 is False
+    assert "街头采访" in street_en.reject_reason
+
+    street_zh = score_channel(
+        "城市街访日记",
+        ["街头采访路人周末去哪玩", "随机采访大学生消费观", "街访年轻人对工作的看法"],
+        median_dur_sec=420,
+        video_count=30,
+    )
+    assert street_zh.passed_tier1 is False
+    assert "街头采访" in street_zh.reject_reason
+
+    # 2. China politics channels MUST be hard-rejected
+    pol_zh = score_channel(
+        "王志安时政评论",
+        ["中南海最新政经观察", "台海局势与两岸政治深度对谈", "时政热点访谈节目"],
+        median_dur_sec=1200,
+        video_count=100,
+    )
+    assert pol_zh.passed_tier1 is False
+    assert "涉政" in pol_zh.reject_reason
+
+    pol_en = score_channel(
+        "China Unfiltered",
+        ["Chinese Politics Roundtable", "CCP Policy Discussion with Guest", "China Geopolitics Podcast"],
+        median_dur_sec=900,
+        video_count=80,
+    )
+    assert pol_en.passed_tier1 is False
+    assert "涉政" in pol_en.reject_reason
+
+    # 3. Empty-handed talking heads with no physical object evidence MUST be rejected for object_interaction
+    empty_obj = score_channel(
+        "美国买房理财说",
+        ["达拉斯房产投资心得分享", "2026股市理财趋势深度体验", "如何通过思维改变人生"],
+        median_dur_sec=600,
+        video_count=40,
+        hint_kind="object_interaction",
+    )
+    assert empty_obj.passed_tier1 is False
+    assert ("手中无实物" in empty_obj.reject_reason) or ("缺乏明确物体" in empty_obj.reject_reason) or ("相关性分不足" in empty_obj.reject_reason)
 
 
 def test_firearms_and_solo_instrument_channels_score_as_object_interaction():

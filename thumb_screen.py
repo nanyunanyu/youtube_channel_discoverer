@@ -86,7 +86,11 @@ def evaluate_thumb_counts(
     *,
     split_suspected: bool = False,
 ) -> tuple[str, str]:
-    """Conservative high-recall pre-filter verdict from hq1/2/3 foreground face counts."""
+    """Strict clear-face pre-filter verdict from hq1/2/3 foreground face counts.
+
+    Rejects faceless/low-face channels (r0 > 0.35 for object_interaction, r0 > 0.45 for conversation)
+    and suspected split-screen conversation channels up front.
+    """
     if not face_counts:
         return "error", "未获取到有效预览帧"
     n = len(face_counts)
@@ -98,25 +102,27 @@ def evaluate_thumb_counts(
     r2 = ge2 / n
 
     if target_kind == "conversation":
-        if ge2 >= 2 or (n <= 4 and ge2 >= 1):
-            status, note = "pass", f"3帧预筛通过(≥2人 {ge2}/{n}帧)"
-        elif ge2 == 0:
-            status, note = "fail", f"单人/无人(≥2人 0/{n}帧)"
-        else:
-            status, note = "borderline", f"边缘(≥2人仅 {ge2}/{n}帧)"
-    elif target_kind == "object_interaction":
-        if r0 >= 0.75:
-            status, note = "fail", f"pov_no_face(0人脸 {eq0}/{n}帧)"
-        elif r2 >= 0.56:
-            status, note = "fail", f"多人频道(≥2人 {ge2}/{n}帧)"
-        elif r1 >= 0.45 and r0 <= 0.45 and r2 <= 0.40:
-            status, note = "pass", f"3帧预筛通过(=1人 {eq1}/{n}帧)"
-        else:
-            status, note = "borderline", f"边缘(=1人 {eq1}/{n}, 0人 {eq0}/{n}, ≥2人 {ge2}/{n})"
-    else:
-        status = "pass" if (eq1 + ge2) >= max(1, n // 2) else "fail"
-        note = f"人脸帧 {eq1 + ge2}/{n}"
+        if split_suspected:
+            return "fail", f"疑似分屏(≥2人 {ge2}/{n}帧) [疑似分屏]"
+        if ge2 == 0 or r0 > 0.45:
+            return "fail", f"不见人物脸/无多人同框(0人脸 {eq0}/{n}, ≥2人 {ge2}/{n}帧)"
+        if (r2 >= 0.44 or (n <= 4 and ge2 >= 2)) and r0 <= 0.25:
+            return "pass", f"3帧预筛通过(≥2人 {ge2}/{n}帧)"
+        return "borderline", f"边缘(≥2人 {ge2}/{n}, 0人脸 {eq0}/{n}帧)"
 
+    if target_kind == "object_interaction":
+        if r0 >= 0.75:
+            return "fail", f"pov_no_face(0人脸 {eq0}/{n}帧)"
+        if r0 > 0.35:
+            return "fail", f"不见人物脸/无脸帧过多(0人脸 {eq0}/{n}帧)"
+        if r2 >= 0.50:
+            return "fail", f"多人频道(≥2人 {ge2}/{n}帧)"
+        if r1 >= 0.55 and r0 <= 0.25 and r2 <= 0.35:
+            return "pass", f"3帧预筛通过(=1人 {eq1}/{n}帧)"
+        return "borderline", f"边缘(=1人 {eq1}/{n}, 0人 {eq0}/{n}, ≥2人 {ge2}/{n})"
+
+    status = "pass" if (eq1 + ge2) >= max(1, n // 2) and r0 <= 0.35 else "fail"
+    note = f"人脸帧 {eq1 + ge2}/{n}"
     if split_suspected:
         note += " [疑似分屏]"
     return status, note
@@ -131,6 +137,9 @@ def screen_channel_thumbnails(
     max_videos: int = 3,
     workers: int = 4,
     min_face_height_ratio: float = 0.06,
+    max_face_height_ratio: float = 1.0,
+    min_face_score: float = 0.0,
+    min_face_sharpness: float = 0.0,
     rel_max_face_ratio: float = 0.30,
     session: Optional[requests.Session] = None,
 ) -> ThumbScreenSummary:
@@ -138,6 +147,12 @@ def screen_channel_thumbnails(
     vids = [str(v).strip() for v in video_ids if str(v).strip()][:max_videos]
     if not vids:
         return ThumbScreenSummary("error", 0, note="无样本视频ID")
+
+    # Apply stricter clear-face rules on object_interaction (aligned with visual_qc clear-face gate)
+    eff_min_h = max(min_face_height_ratio, 0.10) if target_kind == "object_interaction" else min_face_height_ratio
+    eff_max_h = min(max_face_height_ratio, 0.58) if target_kind == "object_interaction" else max_face_height_ratio
+    eff_min_score = max(min_face_score, 0.82) if target_kind == "object_interaction" else min_face_score
+    eff_min_sharp = max(min_face_sharpness, 35.0) if target_kind == "object_interaction" else min_face_sharpness
 
     tasks = [(vid, slot) for vid in vids for slot in PREVIEW_SLOTS]
     owns_session = session is None
@@ -166,7 +181,10 @@ def screen_channel_thumbnails(
             for b in count_foreground_faces(
                 img,
                 detector,
-                min_face_height_ratio=min_face_height_ratio,
+                min_face_height_ratio=eff_min_h,
+                max_face_height_ratio=eff_max_h,
+                min_face_score=eff_min_score,
+                min_face_sharpness=eff_min_sharp,
                 rel_max_face_ratio=rel_max_face_ratio,
             )
             if b.is_foreground

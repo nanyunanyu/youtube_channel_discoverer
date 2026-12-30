@@ -18,6 +18,14 @@ def test_evaluate_thumb_counts_conversation():
     st3, _ = evaluate_thumb_counts([1, 1, 2, 1, 1, 1, 1, 1, 1], "conversation")
     assert st3 == "borderline"
 
+    # Too many faceless frames or suspected split-screen MUST hard-fail
+    st_noface, note_nf = evaluate_thumb_counts([0, 0, 0, 0, 0, 2, 2, 1, 1], "conversation")
+    assert st_noface == "fail"
+    assert "不见人物脸" in note_nf
+
+    st_split, _ = evaluate_thumb_counts([2, 2, 2, 2, 2, 2], "conversation", split_suspected=True)
+    assert st_split == "fail"
+
 
 def test_evaluate_thumb_counts_object_interaction():
     st, _ = evaluate_thumb_counts([1, 2, 1, 1, 1, 0], "object_interaction")
@@ -26,6 +34,11 @@ def test_evaluate_thumb_counts_object_interaction():
     st_pov, note_pov = evaluate_thumb_counts([0, 0, 0, 0, 0, 0], "object_interaction")
     assert st_pov == "fail"
     assert "pov_no_face" in note_pov
+
+    # 4/9 frames with no face (>35%) MUST fail under strict face-visibility rule
+    st_lowface, note_lf = evaluate_thumb_counts([1, 1, 1, 1, 1, 0, 0, 0, 0], "object_interaction")
+    assert st_lowface == "fail"
+    assert "不见人物脸" in note_lf
 
     st_multi, _ = evaluate_thumb_counts([2, 2, 2, 2, 1, 2], "object_interaction")
     assert st_multi == "fail"

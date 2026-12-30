@@ -7,11 +7,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .config import (
+    CHINA_POLITICS_TERMS,
     CONVERSATION_POSITIVE,
+    EMPTY_HAND_NON_OBJECT_TERMS,
     HARD_NEGATIVE_TERMS,
     NEWS_LOGO_MARKERS,
     OBJECT_INTERACTION_POSITIVE,
     SOFT_NEGATIVE_TERMS,
+    STREET_INTERVIEW_TERMS,
 )
 
 _HIRAGANA_KATAKANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]")
@@ -247,7 +250,19 @@ def score_channel(
         kind = "object_interaction"
         base_score = obj_raw
 
-    # Hard & soft negative checks
+    # Hard & soft negative checks + dedicated street-interview / China-politics / empty-hand filters
+    street_header_hits = _match_terms(combined_header, STREET_INTERVIEW_TERMS)
+    street_video_hits = sum(1 for t in all_titles_lower if _match_terms(t, STREET_INTERVIEW_TERMS))
+    street_ratio = street_video_hits / denom if all_titles_lower else 0.0
+
+    pol_header_hits = _match_terms(combined_header, CHINA_POLITICS_TERMS)
+    pol_video_hits = sum(1 for t in all_titles_lower if _match_terms(t, CHINA_POLITICS_TERMS))
+    pol_ratio = pol_video_hits / denom if all_titles_lower else 0.0
+
+    empty_hand_header_hits = _match_terms(combined_header, EMPTY_HAND_NON_OBJECT_TERMS)
+    empty_hand_video_hits = sum(1 for t in all_titles_lower if _match_terms(t, EMPTY_HAND_NON_OBJECT_TERMS))
+    empty_hand_ratio = empty_hand_video_hits / denom if all_titles_lower else 0.0
+
     hard_video_hits = sum(1 for t in all_titles_lower if _match_terms(t, HARD_NEGATIVE_TERMS))
     hard_header_hits = _match_terms(combined_header, HARD_NEGATIVE_TERMS)
     soft_video_hits = sum(1 for t in all_titles_lower if _match_terms(t, SOFT_NEGATIVE_TERMS))
@@ -264,6 +279,8 @@ def score_channel(
     if soft_header_hits:
         penalty += 12.0
     penalty += min(28.0, soft_ratio * 32.0)
+    if kind == "object_interaction" and (empty_hand_header_hits or empty_hand_ratio >= 0.30):
+        penalty += 25.0
     # Note: Hard subtitles and watermarks/channel logos are allowed; NEWS_LOGO_MARKERS are kept only as metadata tags.
 
     # Structural bonuses / penalties
@@ -291,9 +308,21 @@ def score_channel(
         reject_reason = f"视频数过少 ({video_count}<{min_videos})"
     elif median_dur_sec > 0 and median_dur_sec < 75.0:
         reject_reason = f"疑似Shorts频道 (中位时长 {median_dur_sec:.0f}s)"
+    elif pol_header_hits or pol_video_hits >= 2 or pol_ratio >= 0.15:
+        hit_label = ",".join(pol_header_hits[:2]) or f"{pol_video_hits}条命中"
+        reject_reason = f"命中涉政排除词 ({hit_label})"
+    elif street_header_hits or street_video_hits >= 2 or street_ratio >= 0.20:
+        hit_label = ",".join(street_header_hits[:2]) or f"{street_video_hits}条命中"
+        reject_reason = f"命中街头采访排除词 ({hit_label})"
     elif hard_header_hits or hard_ratio >= 0.45:
         hit_label = ",".join(hard_header_hits[:2]) or f"{hard_ratio:.0%}"
         reject_reason = f"命中硬负向词 ({hit_label})"
+    elif kind == "object_interaction" and empty_hand_header_hits and not obj_header_hits and obj_ratio < 0.50:
+        reject_reason = f"手中无实物/非物体交互域 ({','.join(empty_hand_header_hits[:2])})"
+    elif kind == "object_interaction" and all_titles_lower and not (
+        (obj_video_hits >= 2 and obj_ratio >= 0.30) or (len(obj_header_hits) >= 1 and obj_video_hits >= 2)
+    ):
+        reject_reason = f"缺乏明确物体交互证据 ({obj_video_hits}/{len(all_titles_lower)}条命中)"
     elif total < min_relevance_score:
         reject_reason = f"相关性分不足 ({total:.1f}<{min_relevance_score:.1f})"
 
@@ -307,6 +336,11 @@ def score_channel(
         "dur_bonus": round(dur_bonus, 1),
         "catalog_bonus": round(catalog_bonus, 1),
         "penalty": round(penalty, 1),
+        "street_hits": street_header_hits[:3],
+        "street_video_hits": street_video_hits,
+        "pol_hits": pol_header_hits[:3],
+        "pol_video_hits": pol_video_hits,
+        "empty_hand_hits": empty_hand_header_hits[:3],
         "hard_header_hits": hard_header_hits[:4],
         "soft_header_hits": soft_header_hits[:4],
         "hard_ratio": round(hard_ratio, 2),
@@ -341,6 +375,8 @@ def score_video_for_queue(
     obj_hits = len(_match_terms(text, OBJECT_INTERACTION_POSITIVE))
     hard_hits = len(_match_terms(text, HARD_NEGATIVE_TERMS))
     soft_hits = len(_match_terms(text, SOFT_NEGATIVE_TERMS))
+    street_hits = len(_match_terms(text, STREET_INTERVIEW_TERMS))
+    pol_hits = len(_match_terms(text, CHINA_POLITICS_TERMS))
 
     if hint_kind == "conversation":
         rel = conv_hits * 12.0 + obj_hits * 2.0
@@ -352,7 +388,7 @@ def score_video_for_queue(
     seed_boost = 40.0 if source_type in {"links_db", "xlsx", "manual"} else (25.0 if source_type == "keyword" else 0.0)
     cooccur_boost = min(24.0, max(0, discovered_from_count - 1) * 8.0)
     depth_penalty = depth * 9.0
-    neg_penalty = hard_hits * 35.0 + soft_hits * 10.0
+    neg_penalty = hard_hits * 35.0 + soft_hits * 10.0 + street_hits * 50.0 + pol_hits * 60.0
     return round(seed_boost + rel + cooccur_boost - depth_penalty - neg_penalty, 2)
 
 

@@ -9,7 +9,7 @@ from .config import CONTENT_KINDS, CURATED_SEED_CHANNELS, KEYWORD_MATRIX, Discov
 from .db import DiscoveryDB, make_channel_key
 from .scoring import is_likely_short, score_channel, score_video_for_queue
 from .sync_client import load_keywords_md, load_links_db_records, load_source_xlsx
-from .thumb_screen import _make_cdn_session, screen_channel_thumbnails
+from .thumb_screen import _make_cdn_session, evaluate_thumb_counts, screen_channel_thumbnails
 from .visual_probe import probe_channel_visual
 from .visual_qc import VisualThresholds, YuNetDetector
 from .youtube_client import CircuitBreakError, YouTubeDiscoveryClient
@@ -933,19 +933,43 @@ def rescore_rejected_channels(
     db: DiscoveryDB,
     config: DiscoverConfig,
     *,
+    include_pending: bool = False,
+    recheck_thumbs: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
-    """Offline re-score channels previously auto-rejected for low relevance score only."""
+    """Offline re-score channels using updated scoring/exclusion rules and optional thumb-summary re-eval.
+
+    By default re-scores previously auto-rejected low-score channels. When `include_pending=True`,
+    also re-evaluates `pending_review` channels so newly added exclusion rules (street interviews,
+    China politics, empty-handed no-object channels) immediately demote violating channels.
+    Never modifies human-approved, synced, or links.db rows.
+    """
     import json
 
+    totals = {
+        "checked": 0,
+        "promoted": 0,
+        "demoted": 0,
+        "still_rejected": 0,
+        "still_pending": 0,
+        "thumbs_rechecked": 0,
+        "thumbs_demoted": 0,
+    }
+
     rows = db.list_channels(state="rejected", exclude_links_db=True, limit=None)
-    totals = {"checked": 0, "promoted": 0, "still_rejected": 0}
+    if include_pending:
+        rows = list(rows) + list(db.list_channels(state="pending_review", exclude_links_db=True, limit=None))
+
     for ch in rows:
+        cur_state = str(ch.get("state") or "")
         reason = str(ch.get("reject_reason") or "")
-        if not reason.startswith("相关性分不足"):
-            continue
         if ch.get("links_db_status") == "excluded":
             continue
+        if cur_state == "rejected" and not reason.startswith("相关性分不足"):
+            continue
+        if str(ch.get("enrich_status") or "") != "done":
+            continue
+
         totals["checked"] += 1
         samples = ch.get("sample_videos") or []
         sample_titles = [str(v.get("title") or "") for v in samples if v.get("title")] or list(ch.get("sample_titles") or [])
@@ -962,9 +986,8 @@ def rescore_rejected_channels(
             min_video_duration_sec=config.min_video_duration_sec,
             min_relevance_score=config.min_relevance_score,
         )
-        # Update score/kind/lang and promote back to pending_review if newly passing Tier-1
+        new_state = "pending_review" if res.passed_tier1 else "rejected"
         with db._lock:
-            new_state = "pending_review" if res.passed_tier1 else "rejected"
             db.conn.execute(
                 """
                 UPDATE channels SET
@@ -991,11 +1014,36 @@ def rescore_rejected_channels(
                 ),
             )
             db.conn.commit()
-        if res.passed_tier1:
+        if cur_state == "rejected" and new_state == "pending_review":
             totals["promoted"] += 1
-        else:
+        elif cur_state == "pending_review" and new_state == "rejected":
+            totals["demoted"] += 1
+        elif new_state == "rejected":
             totals["still_rejected"] += 1
-    log(f"[重评分] 已重评 {totals['checked']} 个低分拒收频道 -> 新晋级待3帧预筛 {totals['promoted']} 个")
+        else:
+            totals["still_pending"] += 1
+
+        if recheck_thumbs and new_state == "pending_review":
+            raw_ts = ch.get("thumb_face_summary_json")
+            try:
+                ts_obj = json.loads(raw_ts) if isinstance(raw_ts, str) and raw_ts else {}
+            except Exception:
+                ts_obj = {}
+            fcs = ts_obj.get("face_counts")
+            if isinstance(fcs, list) and fcs:
+                old_tstat = str(ch.get("thumb_screen_status") or "unknown")
+                split_flag = bool(ts_obj.get("split_screen_suspected"))
+                new_tstat, new_tnote = evaluate_thumb_counts([int(x) for x in fcs], res.content_kind, split_suspected=split_flag)
+                totals["thumbs_rechecked"] += 1
+                if new_tstat != old_tstat or new_tnote != str(ch.get("thumb_screen_note") or ""):
+                    db.save_channel_thumb_screen(ch["canonical_key"], status=new_tstat, face_summary=ts_obj, note=new_tnote)
+                    if old_tstat == "pass" and new_tstat != "pass":
+                        totals["thumbs_demoted"] += 1
+
+    log(
+        f"[重评分] 已重评 {totals['checked']} 个频道 -> 晋级 {totals['promoted']} / 排除 {totals['demoted']} "
+        f"(3帧重核 {totals['thumbs_rechecked']} / 降级 {totals['thumbs_demoted']})"
+    )
     return totals
 
 def run_batch(
