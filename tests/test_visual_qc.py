@@ -138,10 +138,23 @@ def test_foreground_face_filtering_and_person_rules(monkeypatch: pytest.MonkeyPa
 
 
 def test_split_screen_heuristic_and_db_visual_columns(tmp_path):
-    # Strong vertical seam in exact center
+    # Strong vertical seam in exact center (pixel-locked across frames)
     f = np.full((270, 480, 3), 80, dtype=np.uint8)
     f[:, 240:] = 190
     assert detect_split_screen([f, f, f]) is True
+
+    # Moving vertical pillar across frames (simulates handheld street interview) -> NOT split screen
+    moving = []
+    for pos in (200, 225, 248, 270, 292):
+        mf = np.full((270, 480, 3), 80, dtype=np.uint8)
+        mf[:, pos:] = 190
+        moving.append(mf)
+    assert detect_split_screen(moving) is False
+
+    # Partial/broken vertical edge (<78% continuity) -> NOT split screen
+    partial = np.full((270, 480, 3), 80, dtype=np.uint8)
+    partial[70:190, 240:] = 240
+    assert detect_split_screen([partial, partial, partial]) is False
 
     solid = _textured_bg(seed=5)
     assert detect_split_screen([solid, solid, solid]) is False
@@ -166,3 +179,30 @@ def test_split_screen_heuristic_and_db_visual_columns(tmp_path):
         assert rows[0]["clean_segments_count"] == 3
         assert rows[0]["visual_thumbs"] == ["UCVIS00000000000001/w1_abc.jpg"]
         assert db.stats()["channels"]["visual_pass"] == 1
+
+
+def test_probe_channel_visual_early_exit_passes_on_single_clean_segment(tmp_path, monkeypatch):
+    from youtube_channel_discoverer import visual_probe
+    from youtube_channel_discoverer.config import DiscoverConfig
+    from youtube_channel_discoverer.visual_qc import WindowVisualResult
+
+    calls: list[tuple[str, int]] = []
+
+    def _fake_probe_video(_sess, _cfg, vid, **kwargs):
+        calls.append((vid, kwargs["stop_after_clean"]))
+        return [WindowVisualResult(0.0, 15.0, 150, [], [], clean_segments_count=1, clean_seconds_total=10.0)], None
+
+    monkeypatch.setattr(visual_probe, "probe_video_visual", _fake_probe_video)
+    summary = visual_probe.probe_channel_visual(
+        None,  # type: ignore[arg-type]
+        DiscoverConfig(),
+        "UC_EARLY",
+        ["vid_one", "vid_two"],
+        target_kind="conversation",
+        detector=None,  # type: ignore[arg-type]
+        thumbs_root=tmp_path,
+        stop_after_clean=1,
+    )
+    assert summary.visual_status == "pass"
+    assert summary.clean_segments_count == 1
+    assert calls == [("vid_one", 1)]

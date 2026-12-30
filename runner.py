@@ -9,6 +9,7 @@ from .config import CONTENT_KINDS, KEYWORD_MATRIX, DiscoverConfig
 from .db import DiscoveryDB, make_channel_key
 from .scoring import is_likely_short, score_channel, score_video_for_queue
 from .sync_client import load_keywords_md, load_links_db_records, load_source_xlsx
+from .thumb_screen import screen_channel_thumbnails
 from .visual_probe import probe_channel_visual
 from .visual_qc import VisualThresholds, YuNetDetector
 from .youtube_client import CircuitBreakError, YouTubeDiscoveryClient
@@ -367,6 +368,7 @@ def run_keyword_search(
     return totals
 
 
+
 def run_discover(
     db: DiscoveryDB,
     client: YouTubeDiscoveryClient,
@@ -483,6 +485,7 @@ def run_discover(
     return totals
 
 
+
 def run_enrich(
     db: DiscoveryDB,
     client: YouTubeDiscoveryClient,
@@ -572,6 +575,7 @@ def run_enrich(
     return totals
 
 
+
 def _probe_channel_specs(
     db: DiscoveryDB,
     client: YouTubeDiscoveryClient,
@@ -629,6 +633,70 @@ def _probe_channel_specs(
     return status
 
 
+def run_thumb_screen(
+    db: DiscoveryDB,
+    config: DiscoverConfig,
+    *,
+    limit: int = 200,
+    force: bool = False,
+    content_kind: str = "",
+    language: str = "",
+    max_videos: int = 3,
+    workers: int = 4,
+    only_pending_review: bool = True,
+    thresholds: VisualThresholds = VisualThresholds(),
+    log: Callable[[str], None] = print,
+) -> dict[str, int]:
+    """Ultra-fast Tier-2.5 face visibility pre-screen via i.ytimg.com hq1/hq2/hq3.jpg."""
+    targets = db.list_channels_for_thumb_screen(
+        limit=limit,
+        force=force,
+        content_kind=content_kind,
+        language=language,
+        only_pending_review=only_pending_review,
+    )
+    totals = {"checked": 0, "pass": 0, "borderline": 0, "fail": 0, "error": 0}
+    if not targets:
+        log("[3帧预筛] 没有符合条件的待检频道")
+        return totals
+
+
+    detector = YuNetDetector(score_thresh=thresholds.face_score_thresh)
+    for ch in targets:
+        ckey = ch["canonical_key"]
+        target_kind = str(ch.get("content_kind_guess") or content_kind or "")
+        samples = ch.get("sample_videos") or []
+        picks = _pick_representative_videos(
+            samples,
+            max_pick=max_videos,
+            min_dur=config.min_video_duration_sec,
+            max_dur=config.max_probe_duration_sec,
+        )
+        vids = [str(v.get("video_id") or "") for v in picks if v.get("video_id")]
+        res = screen_channel_thumbnails(
+            config,
+            vids,
+            target_kind=target_kind,
+            detector=detector,
+            max_videos=max_videos,
+            workers=workers,
+            min_face_height_ratio=thresholds.min_face_height_ratio,
+            rel_max_face_ratio=thresholds.rel_max_face_ratio,
+        )
+        db.save_channel_thumb_screen(
+            ckey,
+            status=res.status,
+            face_summary=res.as_summary_dict(),
+            note=res.note,
+        )
+        totals["checked"] += 1
+        totals[res.status] = totals.get(res.status, 0) + 1
+        icon = {"pass": "✓", "borderline": "△", "fail": "×", "error": "?"}.get(res.status, "?")
+        log(f"[3帧{icon}] {ckey} | {target_kind}/{ch.get('language_guess') or '?'} | {res.note} | {str(ch.get('title') or '')[:30]}")
+    return totals
+
+
+
 def run_visual_check(
     db: DiscoveryDB,
     client: YouTubeDiscoveryClient,
@@ -636,12 +704,15 @@ def run_visual_check(
     *,
     limit: int = 20,
     only_spec_pass: bool = True,
+    skip_thumb_fail: bool = True,
+    require_thumb_pass: bool = False,
     force: bool = False,
     content_kind: str = "",
     language: str = "",
     keys: Optional[list[str]] = None,
     num_windows: int = 3,
     segs_per_window: int = 3,
+    stop_after_clean: int = 1,
     thresholds: VisualThresholds = VisualThresholds(),
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
@@ -649,6 +720,8 @@ def run_visual_check(
     targets = db.list_channels_for_visual_check(
         limit=limit,
         only_spec_pass=only_spec_pass,
+        skip_thumb_fail=skip_thumb_fail,
+        require_thumb_pass=require_thumb_pass,
         force=force,
         content_kind=content_kind,
         language=language,
@@ -658,6 +731,7 @@ def run_visual_check(
     if not targets:
         log("[视觉] 没有符合条件的待检频道")
         return totals
+
 
     detector = YuNetDetector(score_thresh=thresholds.face_score_thresh)
     for ch in targets:
@@ -683,8 +757,19 @@ def run_visual_check(
             thresholds=thresholds,
             num_windows=num_windows,
             segs_per_window=segs_per_window,
+            stop_after_clean=stop_after_clean,
             log=log,
         )
+        if summary.spec_meta is not None and ch.get("spec_check_status") in ("unknown", "", None):
+            sm = summary.spec_meta
+            db.save_channel_spec_probe(
+                ckey,
+                spec_check_status=str(sm.get("status") or "error"),
+                max_height=int(sm.get("max_height") or 0),
+                max_fps=float(sm.get("max_fps") or 0.0),
+                has_audio=bool(sm.get("has_audio")),
+                detail=f"{sm.get('video_id')}:{sm.get('detail')}",
+            )
         db.save_channel_visual(
             ckey,
             visual_status=summary.visual_status,
@@ -705,6 +790,77 @@ def run_visual_check(
         log(f"[视觉{icon}] {ckey} | score={summary.visual_score:.1f} | {summary.note}")
     return totals
 
+
+
+
+def rescore_rejected_channels(
+    db: DiscoveryDB,
+    config: DiscoverConfig,
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, int]:
+    """Offline re-score channels previously auto-rejected for low relevance score only."""
+    import json
+
+    rows = db.list_channels(state="rejected", exclude_links_db=True, limit=None)
+    totals = {"checked": 0, "promoted": 0, "still_rejected": 0}
+    for ch in rows:
+        reason = str(ch.get("reject_reason") or "")
+        if not reason.startswith("相关性分不足"):
+            continue
+        if ch.get("links_db_status") == "excluded":
+            continue
+        totals["checked"] += 1
+        samples = ch.get("sample_videos") or []
+        sample_titles = [str(v.get("title") or "") for v in samples if v.get("title")] or list(ch.get("sample_titles") or [])
+        res = score_channel(
+            str(ch.get("title") or ""),
+            sample_titles,
+            description=str(ch.get("description") or ""),
+            median_dur_sec=float(ch.get("recent_median_dur_sec") or 0.0),
+            video_count=int(ch.get("video_count_est") or 0),
+            discovered_from_count=int(ch.get("discovered_from_count") or 0),
+            hint_kind=str(ch.get("content_kind_hint") or ""),
+            hint_lang=str(ch.get("language_hint") or ""),
+            min_videos=config.min_videos_in_channel,
+            min_video_duration_sec=config.min_video_duration_sec,
+            min_relevance_score=config.min_relevance_score,
+        )
+        # Update score/kind/lang and promote back to pending_review if newly passing Tier-1
+        with db._lock:
+            new_state = "pending_review" if res.passed_tier1 else "rejected"
+            db.conn.execute(
+                """
+                UPDATE channels SET
+                  content_kind_guess = ?,
+                  language_guess = ?,
+                  language_confidence = ?,
+                  mixed_zh_en = ?,
+                  relevance_score = ?,
+                  score_breakdown_json = ?,
+                  state = ?,
+                  reject_reason = ?
+                WHERE id = ?
+                """,
+                (
+                    res.content_kind,
+                    res.language,
+                    float(res.language_confidence),
+                    1 if res.mixed_zh_en else 0,
+                    float(res.relevance_score),
+                    json.dumps(res.breakdown, ensure_ascii=False),
+                    new_state,
+                    res.reject_reason,
+                    ch["id"],
+                ),
+            )
+            db.conn.commit()
+        if res.passed_tier1:
+            totals["promoted"] += 1
+        else:
+            totals["still_rejected"] += 1
+    log(f"[重评分] 已重评 {totals['checked']} 个低分拒收频道 -> 新晋级待3帧预筛 {totals['promoted']} 个")
+    return totals
 
 def run_batch(
     db: DiscoveryDB,

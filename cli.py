@@ -15,7 +15,7 @@ from .config import (
 )
 from .db import DiscoveryDB
 from .review_server import run_review_server
-from .runner import run_batch, run_discover, run_enrich, run_keyword_search, run_visual_check, seed_all
+from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all
 from .sync_client import export_candidates_csv_bytes, export_candidates_json, sync_channels_to_link_saver
 from .youtube_client import YouTubeDiscoveryClient
 
@@ -71,20 +71,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--host", default=DEFAULT_REVIEW_HOST)
     sp_rev.add_argument("--port", type=int, default=DEFAULT_REVIEW_PORT)
 
+    sp_thumb = sub.add_parser("thumb-screen", help="极速 3 帧预筛（i.ytimg.com/vi/<id>/hq{1,2,3}.jpg + YuNet，零 yt-dlp）")
+    sp_thumb.add_argument("--limit", type=int, default=200)
+    sp_thumb.add_argument("--force", action="store_true")
+    sp_thumb.add_argument("--kind", default="")
+    sp_thumb.add_argument("--lang", default="")
+    sp_thumb.add_argument("--max-videos", type=int, default=3)
+    sp_thumb.add_argument("--workers", type=int, default=4)
+    sp_thumb.add_argument("--include-rejected", action="store_true")
+
     sp_vis = sub.add_parser("visual-check", help="对候选频道做免整片下载的视觉初筛（无切镜/固定机位/前景人数）")
     sp_vis.add_argument("--limit", type=int, default=20)
-    sp_vis.add_argument("--all-enriched", action="store_true", help="不只筛 spec_pass 频道")
+    sp_vis.add_argument("--all-enriched", action="store_true", help="不只筛 spec_pass 频道（会在同一 yt-dlp -J 里顺带回填 1080p/24fps）")
+    sp_vis.add_argument("--require-thumb-pass", action="store_true", help="仅筛查 3 帧预筛通过(pass)的频道")
+    sp_vis.add_argument("--include-thumb-fail", action="store_true", help="不跳过 3 帧预筛失败的频道")
     sp_vis.add_argument("--force", action="store_true", help="重新检测已有 visual_status 的频道")
     sp_vis.add_argument("--kind", default="")
     sp_vis.add_argument("--lang", default="")
     sp_vis.add_argument("--keys", default="", help="逗号分隔的 canonical_key 列表，精确指定复核频道")
     sp_vis.add_argument("--windows", type=int, default=3)
     sp_vis.add_argument("--segs-per-window", type=int, default=3)
+    sp_vis.add_argument("--stop-after-clean", type=int, default=1, help="找到第 N 段 >=5s 达标段即提前结束（默认 1，传 0 扫完所有窗口）")
 
     sp_sync = sub.add_parser("sync", help="将已批准（中/英）和人工排除项同步到 8767")
     sp_sync.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("stats", help="查看当前发现库统计与象限分布")
+    sub.add_parser("rescore", help="离线用新词表/新门槛重评此前因相关性分不足被拒的频道")
 
     sp_exp = sub.add_parser("export", help="导出候选频道 CSV 或 JSON")
     sp_exp.add_argument("--format", choices=("csv", "json"), default="csv")
@@ -121,6 +134,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "stats":
             _print_stats(db)
             return 0
+        if args.command == "rescore":
+            res = rescore_rejected_channels(db, cfg)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_stats(db)
+            return 0
         if args.command == "sync":
             summary = sync_channels_to_link_saver(db, cfg.link_saver_url, dry_run=args.dry_run)
             print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -148,6 +166,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[导出] 已写入 {args.output}")
             return 0
 
+        if args.command == "thumb-screen":
+            res = run_thumb_screen(
+                db,
+                cfg,
+                limit=args.limit,
+                force=args.force,
+                content_kind=args.kind,
+                language=args.lang,
+                max_videos=args.max_videos,
+                workers=args.workers,
+                only_pending_review=not args.include_rejected,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_stats(db)
+            return 0
         if args.command == "seed" and args.offline:
             seed_all(db, cfg, client=None, expand_playlists=False, seed_channel_videos=0)
             _print_stats(db)
@@ -192,12 +225,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     cfg,
                     limit=args.limit,
                     only_spec_pass=not args.all_enriched,
+                    skip_thumb_fail=not args.include_thumb_fail,
+                    require_thumb_pass=args.require_thumb_pass,
                     force=args.force,
                     content_kind=args.kind,
                     language=args.lang,
                     keys=key_list,
                     num_windows=args.windows,
                     segs_per_window=args.segs_per_window,
+                    stop_after_clean=args.stop_after_clean,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.command == "run-batch":

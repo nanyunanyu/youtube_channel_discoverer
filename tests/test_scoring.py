@@ -62,3 +62,33 @@ def test_score_channel_positive_and_negative():
     )
     assert bad_shorts.passed_tier1 is False
     assert "Shorts" in bad_shorts.reject_reason
+
+
+def test_traditional_chinese_and_new_variants_pass_tier1():
+    tw_tech = score_channel(
+        "蘋果爹",
+        [
+            "iPad mini 一個月心得｜開箱實測體驗",
+            "新相機鏡頭對比評測｜優缺點分析",
+            "MacBook 上手使用心得與教程",
+        ],
+        median_dur_sec=600,
+        video_count=40,
+    )
+    assert tw_tech.passed_tier1 is True
+    assert tw_tech.content_kind == "object_interaction"
+    assert tw_tech.language == "zh"
+
+    street_alt = score_channel(
+        "On the spot Korea",
+        [
+            "What Do Korean Students REALLY Think About Work?",
+            "We talk to strangers in Seoul about dating",
+            "Ask people on the spot: salary expectations",
+        ],
+        median_dur_sec=480,
+        video_count=25,
+    )
+    assert street_alt.passed_tier1 is True
+    assert street_alt.content_kind == "conversation"
+    assert street_alt.language == "en"

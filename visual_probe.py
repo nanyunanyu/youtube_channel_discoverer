@@ -53,6 +53,7 @@ class ChannelVisualSummary:
     thumbs: list[str]
     note: str
     window_details: list[dict[str, Any]] = field(default_factory=list)
+    spec_meta: Optional[dict[str, Any]] = None
 
 
 def _safe_dir_name(key: str) -> str:
@@ -182,9 +183,13 @@ def probe_video_visual(
     thresholds: VisualThresholds = VisualThresholds(),
     num_windows: int = 3,
     segs_per_window: int = 3,
+    stop_after_clean: int = 1,
     log: Callable[[str], None] = print,
 ) -> tuple[list[WindowVisualResult], Optional[dict[str, Any]]]:
-    """Fetch 3 contiguous sidx windows (~15s each, ~2 MB total) and analyze cuts/stability/faces."""
+    """Fetch up to num_windows contiguous sidx windows (~15s each) and analyze cuts/stability/faces.
+
+    When stop_after_clean > 0 (default 1), stops early once that many clean >=5s segments are found.
+    """
     payload = _fetch_video_payload(config, video_id, use_cookies=config.use_cookies)
     spec = evaluate_formats_spec(payload, min_height=config.target_min_height, min_fps=config.target_min_fps)
     stream_url = _pick_preview_stream(payload)
@@ -201,6 +206,7 @@ def probe_video_visual(
 
     windows = _select_contiguous_windows(hdr.entries, num_windows=num_windows, segs_per_window=segs_per_window)
     results: list[WindowVisualResult] = []
+    clean_found = 0
     for w_idx, segs in enumerate(windows):
         start_b = segs[0].byte_offset
         end_b = segs[-1].byte_offset + segs[-1].byte_size - 1
@@ -223,6 +229,9 @@ def probe_video_visual(
             thresholds=thresholds,
         )
         results.append(wres)
+        clean_found += wres.clean_segments_count
+        if stop_after_clean > 0 and clean_found >= stop_after_clean:
+            break
 
     spec_meta = {
         "video_id": video_id,
@@ -247,17 +256,21 @@ def probe_channel_visual(
     thresholds: VisualThresholds = VisualThresholds(),
     num_windows: int = 3,
     segs_per_window: int = 3,
+    stop_after_clean: int = 1,
     log: Callable[[str], None] = print,
 ) -> ChannelVisualSummary:
-    """Probe up to 2 representative videos of a channel and aggregate visual pass/borderline/fail."""
+    """Probe up to 2 representative videos; stops early and passes once stop_after_clean segments found."""
     if not video_ids:
         return ChannelVisualSummary("error", 0.0, 0, 0.0, 0.0, 0.0, 0, {}, [], "无可探测视频")
 
     all_windows: list[tuple[str, WindowVisualResult]] = []
     errors: list[str] = []
+    best_spec: Optional[dict[str, Any]] = None
+    clean_so_far = 0
     for vid in list(video_ids)[:2]:
         try:
-            wlist, _spec = probe_video_visual(
+            remaining = max(1, stop_after_clean - clean_so_far) if stop_after_clean > 0 else 0
+            wlist, spec = probe_video_visual(
                 session,
                 config,
                 vid,
@@ -266,10 +279,16 @@ def probe_channel_visual(
                 thresholds=thresholds,
                 num_windows=num_windows,
                 segs_per_window=segs_per_window,
+                stop_after_clean=remaining,
                 log=log,
             )
+            if spec is not None and (best_spec is None or (spec.get("status") == "pass" and best_spec.get("status") != "pass")):
+                best_spec = spec
             for w in wlist:
                 all_windows.append((vid, w))
+                clean_so_far += w.clean_segments_count
+            if stop_after_clean > 0 and clean_so_far >= stop_after_clean:
+                break
         except CircuitBreakError:
             raise
         except Exception as exc:
@@ -297,14 +316,9 @@ def probe_channel_visual(
     p50 = float(statistics.median(all_face_counts)) if all_face_counts else 0.0
     split_suspected = any(seg.split_screen_suspected for seg in all_segs)
 
-    # Channel verdict per confirmed rule:
-    # >= 2 clean >=5s segments (or >=30% clean ratio with >=1 clean seg) -> pass
-    # 1 clean segment -> borderline
-    # 0 clean segments -> fail
-    if clean_cnt >= 2 or (clean_cnt >= 1 and clean_ratio >= 0.30):
+    # Channel verdict: finding >= 1 clean >=5s uncut static segment with valid person count passes!
+    if clean_cnt >= 1:
         status = "pass"
-    elif clean_cnt == 1:
-        status = "borderline"
     else:
         status = "fail"
 
@@ -398,4 +412,5 @@ def probe_channel_visual(
         thumbs=thumbs,
         note=note,
         window_details=details,
+        spec_meta=best_spec,
     )

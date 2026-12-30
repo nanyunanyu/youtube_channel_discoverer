@@ -547,12 +547,19 @@ def count_foreground_faces(
 
 
 def detect_split_screen(frames: Sequence[np.ndarray]) -> bool:
-    """Heuristic check for persistent vertical/horizontal hard seam down the exact center."""
+    """Detect persistent pixel-locked vertical/horizontal digital split seams (35%-65% region).
+
+    Requires all three signals to curb false positives from background pillars/doorframes:
+    1) strong column/row mean gradient vs scene median gradient,
+    2) high edge continuity along the line (>=78% of pixels have gradient > 12),
+    3) exact seam position stays pixel-locked (<=2px drift) across >=60% of sampled frames.
+    """
     if not frames:
         return False
     picks = [frames[i] for i in np.linspace(0, len(frames) - 1, num=min(5, len(frames)), dtype=int)]
-    vert_hits = 0
-    horiz_hits = 0
+    vert_positions: list[int] = []
+    horiz_positions: list[int] = []
+
     for frame in picks:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
         h, w = gray.shape
@@ -561,21 +568,41 @@ def detect_split_screen(frames: Sequence[np.ndarray]) -> bool:
         gx = np.abs(np.diff(gray, axis=1))
         gy = np.abs(np.diff(gray, axis=0))
 
-        mx = w // 2
-        band_x = gx[:, max(0, mx - 4) : min(w - 1, mx + 4)]
-        col_peaks = band_x.mean(axis=0)
+        # Check vertical seams within 35%-65% width (handles 50/50 and ~40/60 layouts)
+        x0, x1 = int(w * 0.35), int(w * 0.65)
+        band_x = gx[:, x0:x1]
         bg_x = float(np.median(gx[:, max(0, w // 4) : min(w - 1, 3 * w // 4)]))
-        if col_peaks.size and float(col_peaks.max()) > 26.0 and float(col_peaks.max()) > 6.0 * max(1.0, bg_x):
-            vert_hits += 1
+        if band_x.size:
+            col_means = band_x.mean(axis=0)
+            best_rel_x = int(np.argmax(col_means))
+            peak_x = float(col_means[best_rel_x])
+            cont_x = float(np.mean(band_x[:, best_rel_x] > 12.0))
+            if peak_x > 24.0 and peak_x > 5.5 * max(1.0, bg_x) and cont_x >= 0.78:
+                vert_positions.append(x0 + best_rel_x)
 
-        my = h // 2
-        band_y = gy[max(0, my - 4) : min(h - 1, my + 4), :]
-        row_peaks = band_y.mean(axis=1)
+        # Check horizontal seams within 35%-65% height
+        y0, y1 = int(h * 0.35), int(h * 0.65)
+        band_y = gy[y0:y1, :]
         bg_y = float(np.median(gy[max(0, h // 4) : min(h - 1, 3 * h // 4), :]))
-        if row_peaks.size and float(row_peaks.max()) > 26.0 and float(row_peaks.max()) > 6.0 * max(1.0, bg_y):
-            horiz_hits += 1
+        if band_y.size:
+            row_means = band_y.mean(axis=1)
+            best_rel_y = int(np.argmax(row_means))
+            peak_y = float(row_means[best_rel_y])
+            cont_y = float(np.mean(band_y[best_rel_y, :] > 12.0))
+            if peak_y > 24.0 and peak_y > 5.5 * max(1.0, bg_y) and cont_y >= 0.78:
+                horiz_positions.append(y0 + best_rel_y)
+
     need = max(2, math.ceil(len(picks) * 0.6))
-    return vert_hits >= need or horiz_hits >= need
+
+    def _has_locked_cluster(positions: list[int]) -> bool:
+        if len(positions) < need:
+            return False
+        for anchor in positions:
+            if sum(1 for p in positions if abs(p - anchor) <= 2) >= need:
+                return True
+        return False
+
+    return _has_locked_cluster(vert_positions) or _has_locked_cluster(horiz_positions)
 
 
 def _evaluate_person_counts(

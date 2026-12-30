@@ -333,6 +333,7 @@ async function load() {
           ${mixed}${nonZhEn}
         </div>
         ${ch.visual_note ? `<div class="subline" style="color:${vis==='pass'?'var(--emerald)':(vis==='borderline'?'var(--amber)':'var(--muted)')}">${esc(ch.visual_note)}</div>` : ""}
+        ${!ch.visual_note && ch.thumb_screen_note ? `<div class="subline" style="color:var(--muted)">3帧: ${esc(ch.thumb_screen_note)}</div>` : ""}
         ${ch.reject_reason ? `<div class="subline" style="color:var(--rose)">${esc(ch.reject_reason)}</div>` : ""}
       </td>
       <td>

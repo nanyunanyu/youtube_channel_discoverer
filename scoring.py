@@ -202,7 +202,7 @@ def score_channel(
     hint_lang: str = "",
     min_videos: int = 4,
     min_video_duration_sec: float = 120.0,
-    min_relevance_score: float = 38.0,
+    min_relevance_score: float = 30.0,
 ) -> ScoreResult:
     """Compute Tier-1 metadata score for a YouTube channel."""
     clean_samples = [str(s or "").strip() for s in sample_titles if str(s or "").strip()]

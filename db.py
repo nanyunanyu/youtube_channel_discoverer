@@ -229,11 +229,16 @@ class DiscoveryDB:
             ("visual_details_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("visual_note", "TEXT NOT NULL DEFAULT ''"),
             ("visual_checked_at", "TEXT NOT NULL DEFAULT ''"),
+            ("thumb_screen_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("thumb_face_summary_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("thumb_screen_note", "TEXT NOT NULL DEFAULT ''"),
+            ("thumb_checked_at", "TEXT NOT NULL DEFAULT ''"),
         ]
         for col, ddl in additions:
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE channels ADD COLUMN {col} {ddl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_channels_visual ON channels(visual_status, visual_score DESC)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_channels_thumb ON channels(thumb_screen_status)")
 
     def __enter__(self) -> "DiscoveryDB":
         return self
@@ -687,11 +692,77 @@ class DiscoveryDB:
             )
             self.conn.commit()
 
+    def save_channel_thumb_screen(
+        self,
+        canonical_key: str,
+        *,
+        status: str,
+        face_summary: Optional[Mapping[str, Any]] = None,
+        note: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self.conn.execute(
+                """
+                UPDATE channels SET
+                  thumb_screen_status = ?,
+                  thumb_face_summary_json = ?,
+                  thumb_screen_note = ?,
+                  thumb_checked_at = ?,
+                  updated_at = ?
+                WHERE canonical_key = ?
+                """,
+                (status, json.dumps(dict(face_summary or {}), ensure_ascii=False), note[:300], now, now, canonical_key),
+            )
+            self.conn.commit()
+
+    def list_channels_for_thumb_screen(
+        self,
+        *,
+        limit: int = 200,
+        force: bool = False,
+        content_kind: str = "",
+        language: str = "",
+        only_pending_review: bool = True,
+    ) -> list[dict[str, Any]]:
+        clauses = ["in_links_db = 0", "enrich_status = 'done'"]
+        args: list[Any] = []
+        if only_pending_review:
+            clauses.append("state IN ('pending_review', 'approved', 'candidate')")
+        if not force:
+            clauses.append("thumb_screen_status IN ('unknown', '')")
+            clauses.append("visual_status IN ('unknown', '')")
+        if content_kind:
+            clauses.append("content_kind_guess = ?")
+            args.append(content_kind)
+        if language:
+            clauses.append("language_guess = ?")
+            args.append(language)
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM channels
+                WHERE {' AND '.join(clauses)}
+                ORDER BY relevance_score DESC, discovered_from_count DESC, id ASC
+                LIMIT ?
+                """,
+                args,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = _row_to_dict(row) or {}
+            item["sample_videos"] = json.loads(item.get("sample_videos_json") or "[]")
+            out.append(item)
+        return out
+
     def list_channels_for_visual_check(
         self,
         *,
         limit: int = 20,
         only_spec_pass: bool = True,
+        skip_thumb_fail: bool = True,
+        require_thumb_pass: bool = False,
         force: bool = False,
         content_kind: str = "",
         language: str = "",
@@ -706,6 +777,10 @@ class DiscoveryDB:
         else:
             if only_spec_pass:
                 clauses.append("spec_check_status = 'pass'")
+            if require_thumb_pass:
+                clauses.append("thumb_screen_status = 'pass'")
+            elif skip_thumb_fail:
+                clauses.append("thumb_screen_status != 'fail'")
             if not force:
                 clauses.append("visual_status IN ('unknown', '')")
             clauses.append("state IN ('pending_review', 'approved', 'candidate')")
@@ -721,7 +796,8 @@ class DiscoveryDB:
                 f"""
                 SELECT * FROM channels
                 WHERE {' AND '.join(clauses)}
-                ORDER BY relevance_score DESC, discovered_from_count DESC, id ASC
+                ORDER BY (CASE thumb_screen_status WHEN 'pass' THEN 0 WHEN 'borderline' THEN 1 ELSE 2 END),
+                         relevance_score DESC, discovered_from_count DESC, id ASC
                 LIMIT ?
                 """,
                 args,
@@ -1159,7 +1235,10 @@ class DiscoveryDB:
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'pass' THEN 1 ELSE 0 END) AS visual_pass,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'borderline' THEN 1 ELSE 0 END) AS visual_borderline,
                   SUM(CASE WHEN in_links_db = 0 AND visual_status = 'fail' THEN 1 ELSE 0 END) AS visual_fail,
-                  SUM(CASE WHEN in_links_db = 0 AND visual_status = 'error' THEN 1 ELSE 0 END) AS visual_error
+                  SUM(CASE WHEN in_links_db = 0 AND visual_status = 'error' THEN 1 ELSE 0 END) AS visual_error,
+                  SUM(CASE WHEN in_links_db = 0 AND thumb_screen_status = 'pass' THEN 1 ELSE 0 END) AS thumb_pass,
+                  SUM(CASE WHEN in_links_db = 0 AND thumb_screen_status = 'borderline' THEN 1 ELSE 0 END) AS thumb_borderline,
+                  SUM(CASE WHEN in_links_db = 0 AND thumb_screen_status = 'fail' THEN 1 ELSE 0 END) AS thumb_fail
                 FROM channels
                 """
             ).fetchone()
@@ -1223,6 +1302,9 @@ class DiscoveryDB:
                 "visual_borderline": n(ch_row, "visual_borderline"),
                 "visual_fail": n(ch_row, "visual_fail"),
                 "visual_error": n(ch_row, "visual_error"),
+                "thumb_pass": n(ch_row, "thumb_pass"),
+                "thumb_borderline": n(ch_row, "thumb_borderline"),
+                "thumb_fail": n(ch_row, "thumb_fail"),
             },
             "videos": {
                 "total": n(vid_row, "total"),
