@@ -5,11 +5,11 @@ from __future__ import annotations
 import statistics
 from typing import Any, Callable, Optional
 
-from .config import CONTENT_KINDS, KEYWORD_MATRIX, DiscoverConfig
+from .config import CONTENT_KINDS, CURATED_SEED_CHANNELS, KEYWORD_MATRIX, DiscoverConfig
 from .db import DiscoveryDB, make_channel_key
 from .scoring import is_likely_short, score_channel, score_video_for_queue
 from .sync_client import load_keywords_md, load_links_db_records, load_source_xlsx
-from .thumb_screen import screen_channel_thumbnails
+from .thumb_screen import _make_cdn_session, screen_channel_thumbnails
 from .visual_probe import probe_channel_visual
 from .visual_qc import VisualThresholds, YuNetDetector
 from .youtube_client import CircuitBreakError, YouTubeDiscoveryClient
@@ -262,6 +262,140 @@ def seed_all(
         )
 
     log(f"[导种] 完成: {stats}")
+    return stats
+
+
+def seed_curated_channels(
+    db: DiscoveryDB,
+    client: YouTubeDiscoveryClient,
+    config: DiscoverConfig,
+    *,
+    channels: Optional[list[tuple[str, str, str, str]]] = None,
+    seed_videos: int = 2,
+    content_kind: str = "",
+    language: str = "",
+    force: bool = False,
+    log: Callable[[str], None] = print,
+) -> dict[str, int]:
+    """Seed curated high-signal channels (firearms, cooking, solo instruments, multi-person podcasts)."""
+    items = list(channels) if channels is not None else list(CURATED_SEED_CHANNELS)
+    stats = {"processed": 0, "skipped": 0, "new_channels": 0, "tier1_pass": 0, "videos_enqueued": 0, "errors": 0}
+    for url, kind, lang, note in items:
+        if content_kind and kind != content_kind:
+            continue
+        if language and lang != language:
+            continue
+        handle = url.rstrip("/").split("/@")[-1] if "/@" in url else ""
+        rid = f"@{handle}" if handle else url
+        db.add_seed(
+            seed_type="curated",
+            resource_type="channel",
+            resource_id=rid,
+            canonical_url=url,
+            content_kind=kind,
+            language=lang,
+            notes=note,
+        )
+        existing = db.find_channel(handle=handle) if handle else None
+        if not force and existing and int(existing.get("is_seed") or 0) == 1 and existing.get("enrich_status") == "done":
+            stats["skipped"] += 1
+            continue
+        try:
+            listing = client.list_channel_videos(url, limit=config.channel_sample_limit)
+        except CircuitBreakError:
+            raise
+        except Exception as exc:
+            stats["errors"] += 1
+            log(f"[精选种子] 拉取失败 {rid} ({note}): {str(exc)[:100]}")
+            continue
+        if not listing.videos:
+            stats["errors"] += 1
+            log(f"[精选种子] 无视频 {rid} ({note})")
+            continue
+        ch, created = db.upsert_channel(
+            channel_id=listing.channel_id,
+            handle=listing.handle or handle,
+            fallback_key=rid,
+            title=listing.title,
+            canonical_url=url,
+            subscriber_count=listing.subscriber_count,
+            video_count_est=max(listing.video_count_est, len(listing.videos)),
+            depth=0,
+            content_kind_hint=kind,
+            language_hint=lang,
+            is_seed=True,
+        )
+        if created:
+            stats["new_channels"] += 1
+        non_short = [v for v in listing.videos if not is_likely_short(str(v.get("title") or ""), float(v.get("duration_sec") or 0.0))]
+        durs = [float(v.get("duration_sec") or 0.0) for v in non_short if float(v.get("duration_sec") or 0.0) > 0]
+        median_dur = statistics.median(durs) if durs else 0.0
+        eff_title = listing.title or ch.get("title") or rid
+        score_res = score_channel(
+            eff_title,
+            [str(v.get("title") or "") for v in non_short],
+            description=listing.description,
+            median_dur_sec=median_dur,
+            video_count=max(listing.video_count_est, len(listing.videos)),
+            discovered_from_count=max(2, int(ch.get("discovered_from_count") or 0)),
+            hint_kind=kind,
+            hint_lang=lang,
+            min_videos=config.min_videos_in_channel,
+            min_video_duration_sec=config.min_video_duration_sec,
+            min_relevance_score=config.min_relevance_score,
+        )
+        updated = db.save_channel_enrichment(
+            ch["canonical_key"],
+            title=eff_title,
+            channel_id=listing.channel_id or ch.get("channel_id") or "",
+            handle=listing.handle or ch.get("handle") or handle,
+            description=listing.description,
+            subscriber_count=listing.subscriber_count,
+            video_count_est=max(listing.video_count_est, len(listing.videos)),
+            sample_videos=non_short[:10] if non_short else listing.videos[:10],
+            recent_median_dur_sec=median_dur,
+            content_kind_guess=score_res.content_kind,
+            language_guess=score_res.language,
+            language_confidence=score_res.language_confidence,
+            mixed_zh_en=score_res.mixed_zh_en,
+            relevance_score=score_res.relevance_score,
+            score_breakdown=score_res.breakdown,
+            passed_tier1=score_res.passed_tier1,
+            reject_reason=score_res.reject_reason,
+        )
+        if score_res.passed_tier1:
+            stats["tier1_pass"] += 1
+        picks = _pick_representative_videos(
+            non_short or listing.videos,
+            max_pick=seed_videos,
+            min_dur=config.min_video_duration_sec,
+            max_dur=config.max_probe_duration_sec,
+        )
+        for pv in picks:
+            if db.enqueue_video(
+                video_id=pv["video_id"],
+                channel_key=updated["canonical_key"],
+                channel_id=updated.get("channel_id") or "",
+                channel_handle=updated.get("handle") or "",
+                channel_title=eff_title,
+                title=pv.get("title") or "",
+                duration_sec=float(pv.get("duration_sec") or 0.0),
+                depth=0,
+                priority=score_video_for_queue(
+                    pv.get("title") or "",
+                    eff_title,
+                    hint_kind=kind,
+                    depth=0,
+                    source_type="manual",
+                ) + 20.0,
+                content_kind_hint=kind,
+                language_hint=lang,
+                source_type="curated",
+            ):
+                stats["videos_enqueued"] += 1
+        stats["processed"] += 1
+        log(f"[精选种子✓] {updated['canonical_key']} | {score_res.content_kind}/{score_res.language} | score={score_res.relevance_score:.1f} | {note} | {eff_title[:32]}")
+    log(f"[精选种子] 完成: {stats}")
     return stats
 
 
@@ -662,37 +796,39 @@ def run_thumb_screen(
 
 
     detector = YuNetDetector(score_thresh=thresholds.face_score_thresh)
-    for ch in targets:
-        ckey = ch["canonical_key"]
-        target_kind = str(ch.get("content_kind_guess") or content_kind or "")
-        samples = ch.get("sample_videos") or []
-        picks = _pick_representative_videos(
-            samples,
-            max_pick=max_videos,
-            min_dur=config.min_video_duration_sec,
-            max_dur=config.max_probe_duration_sec,
-        )
-        vids = [str(v.get("video_id") or "") for v in picks if v.get("video_id")]
-        res = screen_channel_thumbnails(
-            config,
-            vids,
-            target_kind=target_kind,
-            detector=detector,
-            max_videos=max_videos,
-            workers=workers,
-            min_face_height_ratio=thresholds.min_face_height_ratio,
-            rel_max_face_ratio=thresholds.rel_max_face_ratio,
-        )
-        db.save_channel_thumb_screen(
-            ckey,
-            status=res.status,
-            face_summary=res.as_summary_dict(),
-            note=res.note,
-        )
-        totals["checked"] += 1
-        totals[res.status] = totals.get(res.status, 0) + 1
-        icon = {"pass": "✓", "borderline": "△", "fail": "×", "error": "?"}.get(res.status, "?")
-        log(f"[3帧{icon}] {ckey} | {target_kind}/{ch.get('language_guess') or '?'} | {res.note} | {str(ch.get('title') or '')[:30]}")
+    with _make_cdn_session(config, pool_size=max(12, workers * 2)) as cdn_session:
+        for ch in targets:
+            ckey = ch["canonical_key"]
+            target_kind = str(ch.get("content_kind_guess") or content_kind or "")
+            samples = ch.get("sample_videos") or []
+            picks = _pick_representative_videos(
+                samples,
+                max_pick=max_videos,
+                min_dur=config.min_video_duration_sec,
+                max_dur=config.max_probe_duration_sec,
+            )
+            vids = [str(v.get("video_id") or "") for v in picks if v.get("video_id")]
+            res = screen_channel_thumbnails(
+                config,
+                vids,
+                target_kind=target_kind,
+                detector=detector,
+                max_videos=max_videos,
+                workers=workers,
+                min_face_height_ratio=thresholds.min_face_height_ratio,
+                rel_max_face_ratio=thresholds.rel_max_face_ratio,
+                session=cdn_session,
+            )
+            db.save_channel_thumb_screen(
+                ckey,
+                status=res.status,
+                face_summary=res.as_summary_dict(),
+                note=res.note,
+            )
+            totals["checked"] += 1
+            totals[res.status] = totals.get(res.status, 0) + 1
+            icon = {"pass": "✓", "borderline": "△", "fail": "×", "error": "?"}.get(res.status, "?")
+            log(f"[3帧{icon}] {ckey} | {target_kind}/{ch.get('language_guess') or '?'} | {res.note} | {str(ch.get('title') or '')[:30]}")
     return totals
 
 

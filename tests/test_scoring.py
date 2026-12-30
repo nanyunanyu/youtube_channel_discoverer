@@ -92,3 +92,35 @@ def test_traditional_chinese_and_new_variants_pass_tier1():
     assert street_alt.passed_tier1 is True
     assert street_alt.content_kind == "conversation"
     assert street_alt.language == "en"
+
+
+def test_firearms_and_solo_instrument_channels_score_as_object_interaction():
+    gun_ch = score_channel(
+        "Forgotten Weapons",
+        [
+            "Browning Recoilless Trap Shotgun: Field Strip and Disassembly",
+            "Beretta Carbine Rifle Review at the Shooting Range",
+            "Classic 9mm Pistol Tabletop Review",
+            "Revolver Gunsmithing History and Mechanics",
+        ],
+        median_dur_sec=900,
+        video_count=200,
+    )
+    assert gun_ch.passed_tier1 is True
+    assert gun_ch.content_kind == "object_interaction"
+    assert gun_ch.language == "en"
+
+    guitar_ch = score_channel(
+        "指弹吉他教室",
+        [
+            "单人吉他指弹演奏教学与和弦演示",
+            "木吉他独奏练习教程",
+            "古筝独奏与吉他弹奏对比演示",
+            "小提琴和吉他乐器实拍教程",
+        ],
+        median_dur_sec=420,
+        video_count=60,
+    )
+    assert guitar_ch.passed_tier1 is True
+    assert guitar_ch.content_kind == "object_interaction"
+    assert guitar_ch.language == "zh"

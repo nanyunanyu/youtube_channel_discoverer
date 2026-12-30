@@ -10,6 +10,7 @@ from youtube_channel_discoverer.youtube_client import (
     evaluate_formats_spec,
     extract_yt_initial_data,
     extract_ytcfg,
+    parse_channel_videos_initial_data,
     parse_continuation_payload,
     parse_duration_text,
     parse_watch_initial_data,
@@ -244,3 +245,98 @@ def test_circuit_breaker_triggers_on_429_and_bot_check():
         _check_response_safety("https://consent.youtube.com/m?continue=x", 200, "")
     with pytest.raises(CircuitBreakError):
         _check_response_safety("https://www.youtube.com/watch?v=abc", 200, "Sign in to confirm you're not a bot")
+
+
+def test_parse_channel_videos_initial_data():
+    sample = {
+        "metadata": {
+            "channelMetadataRenderer": {
+                "externalId": "UCrfKGpvbEQXcbe68dzXgJuA",
+                "title": "Forgotten Weapons",
+                "description": "Firearm mechanics and disassembly",
+                "vanityChannelUrl": "http://www.youtube.com/@ForgottenWeapons",
+            }
+        },
+        "header": {
+            "pageHeaderRenderer": {
+                "content": {
+                    "pageHeaderViewModel": {
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    {
+                                        "metadataParts": [
+                                            {"text": {"content": "@ForgottenWeapons"}},
+                                            {"accessibilityLabel": "3.27 million subscribers, 4.7K videos"},
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "contents": {
+            "twoColumnBrowseResultsRenderer": {
+                "tabs": [
+                    {
+                        "tabRenderer": {
+                            "title": "Videos",
+                            "selected": True,
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentId": "uJXNd0iM-_Y",
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": {"content": "Trap Shotgun Disassembly"},
+                                                                "metadata": {
+                                                                    "contentMetadataViewModel": {
+                                                                        "metadataRows": [
+                                                                            {"metadataParts": [{"text": {"content": "370K views"}}]}
+                                                                        ]
+                                                                    }
+                                                                },
+                                                            }
+                                                        },
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "overlays": [
+                                                                    {
+                                                                        "thumbnailBottomOverlayViewModel": {
+                                                                            "badges": [
+                                                                                {"thumbnailBadgeViewModel": {"text": "21:12"}}
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        }
+                    }
+                ]
+            }
+        },
+    }
+    listing = parse_channel_videos_initial_data(sample, limit=10)
+    assert listing is not None
+    assert listing.channel_id == "UCrfKGpvbEQXcbe68dzXgJuA"
+    assert listing.handle == "forgottenweapons"
+    assert listing.subscriber_count == 3_270_000
+    assert listing.video_count_est == 4_700
+    assert len(listing.videos) == 1
+    assert listing.videos[0]["video_id"] == "uJXNd0iM-_Y"
+    assert listing.videos[0]["duration_sec"] == 1272.0

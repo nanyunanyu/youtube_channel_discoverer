@@ -21,7 +21,7 @@ from .db import DiscoveryDB
 from .face_bank_db import VALID_NAMESPACES
 from .face_bank_extract import DEFAULT_RECOGNIZER, RECOGNIZERS
 from .review_server import run_review_server
-from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all
+from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all, seed_curated_channels
 from .sync_client import export_candidates_csv_bytes, export_candidates_json, sync_channels_to_link_saver
 from .youtube_client import YouTubeDiscoveryClient
 
@@ -46,12 +46,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_seed.add_argument("--offline", action="store_true", help="仅导入本地文件，不联网展开频道/播放列表")
     sp_seed.add_argument("--seed-videos", type=int, default=3, help="每个种子频道抽几条代表视频入队")
 
+    sp_cseed = sub.add_parser("seed-curated", help="导入内置精选种子频道（枪械把玩/做饭/单人乐器/多人对话）")
+    sp_cseed.add_argument("--seed-videos", type=int, default=2)
+    sp_cseed.add_argument("--kind", default="")
+    sp_cseed.add_argument("--lang", default="")
+    sp_cseed.add_argument("--force", action="store_true")
+    sp_cseed.add_argument("--min-delay", type=float, default=1.0)
+    sp_cseed.add_argument("--max-delay", type=float, default=1.8)
+
     sp_search = sub.add_parser("search", help="按多语种关键词矩阵或自定义词搜索视频入队")
     sp_search.add_argument("--query", default="", help="指定单个搜索词")
-    sp_search.add_argument("--kind", choices=("conversation", "object_interaction"), default="object_interaction")
-    sp_search.add_argument("--lang", choices=("zh", "en", "ja", "fr", "de"), default="zh")
+    sp_search.add_argument("--kind", choices=("", "conversation", "object_interaction"), default="")
+    sp_search.add_argument("--lang", choices=("", "zh", "en", "ja", "fr", "de"), default="")
     sp_search.add_argument("--limit", type=int, default=15)
     sp_search.add_argument("--force", action="store_true", help="忽略已跑记录重搜")
+    sp_search.add_argument("--min-delay", type=float, default=1.0)
+    sp_search.add_argument("--max-delay", type=float, default=2.0)
 
     sp_disc = sub.add_parser("discover", help="从优先级队列抓取观看页右侧推荐并扩展频道图谱")
     sp_disc.add_argument("--max-videos", type=int, default=20)
@@ -59,12 +69,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_disc.add_argument("--continuations", type=int, default=1)
     sp_disc.add_argument("--kind", default="")
     sp_disc.add_argument("--lang", default="")
+    sp_disc.add_argument("--min-delay", type=float, default=1.0)
+    sp_disc.add_argument("--max-delay", type=float, default=2.0)
 
     sp_enrich = sub.add_parser("enrich", help="拉取频道视频列表并执行 Tier-1 打分 + 可选 Tier-2 规格探测")
     sp_enrich.add_argument("--limit", type=int, default=30)
     sp_enrich.add_argument("--no-probe-specs", action="store_true")
     sp_enrich.add_argument("--kind", default="")
     sp_enrich.add_argument("--lang", default="")
+    sp_enrich.add_argument("--min-delay", type=float, default=0.9)
+    sp_enrich.add_argument("--max-delay", type=float, default=1.6)
 
     sp_batch = sub.add_parser("run-batch", help="一键执行：导种 → 补种 → 扩图 → 初筛 → 1080p/24fps 探测")
     sp_batch.add_argument("--target", type=int, default=100, help="目标达标候选频道数")
@@ -291,6 +305,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "discover":
             cfg.max_depth = args.max_depth
             cfg.max_continuations = args.continuations
+            cfg.min_delay_sec = args.min_delay
+            cfg.max_delay_sec = args.max_delay
+        elif args.command in {"seed-curated", "search", "enrich"}:
+            cfg.min_delay_sec = args.min_delay
+            cfg.max_delay_sec = args.max_delay
         elif args.command == "run-batch":
             cfg.target_candidates = args.target
             cfg.max_watch_requests_per_batch = args.max_watch_requests
@@ -301,8 +320,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with YouTubeDiscoveryClient(cfg) as client:
             if args.command == "seed":
                 seed_all(db, cfg, client=client, seed_channel_videos=args.seed_videos)
+            elif args.command == "seed-curated":
+                res = seed_curated_channels(
+                    db,
+                    client,
+                    cfg,
+                    seed_videos=args.seed_videos,
+                    content_kind=args.kind,
+                    language=args.lang,
+                    force=args.force,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.command == "search":
-                qs = [(args.query, args.kind, args.lang)] if args.query else None
+                from .config import KEYWORD_MATRIX
+
+                if args.query:
+                    qs = [(args.query, args.kind or "object_interaction", args.lang or "zh")]
+                elif args.kind or args.lang:
+                    qs = []
+                    for k, by_lang in KEYWORD_MATRIX.items():
+                        if args.kind and k != args.kind:
+                            continue
+                        for lg, qlist in by_lang.items():
+                            if args.lang and lg != args.lang:
+                                continue
+                            for q in qlist:
+                                qs.append((q, k, lg))
+                else:
+                    qs = None
                 res = run_keyword_search(db, client, cfg, queries=qs, limit_per_query=args.limit, force=args.force)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.command == "discover":

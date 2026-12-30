@@ -16,6 +16,7 @@ from typing import Any, Optional, Sequence
 import cv2
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 
 from youtube_tools.media.frame_qc import crop_letterbox
 
@@ -51,8 +52,11 @@ class ThumbScreenSummary:
         }
 
 
-def _make_cdn_session(config: DiscoverConfig) -> requests.Session:
+def _make_cdn_session(config: DiscoverConfig, *, pool_size: int = 16) -> requests.Session:
     s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     if config.proxy:
         s.proxies = {"http": config.proxy, "https": config.proxy}
     s.headers.update({"User-Agent": config.user_agent})
@@ -128,6 +132,7 @@ def screen_channel_thumbnails(
     workers: int = 4,
     min_face_height_ratio: float = 0.06,
     rel_max_face_ratio: float = 0.30,
+    session: Optional[requests.Session] = None,
 ) -> ThumbScreenSummary:
     """Fetch hq1/hq2/hq3.jpg for up to 3 videos from i.ytimg.com CDN and score face visibility."""
     vids = [str(v).strip() for v in video_ids if str(v).strip()][:max_videos]
@@ -135,15 +140,20 @@ def screen_channel_thumbnails(
         return ThumbScreenSummary("error", 0, note="无样本视频ID")
 
     tasks = [(vid, slot) for vid in vids for slot in PREVIEW_SLOTS]
+    owns_session = session is None
+    sess = session if session is not None else _make_cdn_session(config, pool_size=max(8, workers + 2))
 
     def _job(pair: tuple[str, int]) -> tuple[str, int, Optional[np.ndarray]]:
         vid, slot = pair
-        with _make_cdn_session(config) as sess:
-            return vid, slot, _fetch_hq_frame(sess, vid, slot)
+        return vid, slot, _fetch_hq_frame(sess, vid, slot)
 
     max_w = max(1, min(workers, len(tasks)))
-    with ThreadPoolExecutor(max_workers=max_w) as pool:
-        fetched = list(pool.map(_job, tasks))
+    try:
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            fetched = list(pool.map(_job, tasks))
+    finally:
+        if owns_session:
+            sess.close()
 
     all_frames: list[np.ndarray] = []
     face_counts: list[int] = []

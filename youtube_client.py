@@ -353,6 +353,150 @@ def parse_watch_initial_data(video_id: str, data: dict[str, Any]) -> WatchRelate
     )
 
 
+def _parse_compact_count(text: str) -> int:
+    raw = str(text or "").strip().replace(",", "")
+    if not raw:
+        return 0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(billion|million|thousand|万|億|亿|[KMBkmb])?", raw, re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    mult = {
+        "k": 1_000,
+        "thousand": 1_000,
+        "万": 10_000,
+        "m": 1_000_000,
+        "million": 1_000_000,
+        "亿": 100_000_000,
+        "億": 100_000_000,
+        "b": 1_000_000_000,
+        "billion": 1_000_000_000,
+    }.get(unit, 1)
+    return int(round(val * mult))
+
+
+def _parse_video_renderer(vr: dict[str, Any]) -> Optional[dict[str, Any]]:
+    vid = str(vr.get("videoId") or "").strip()
+    if not VIDEO_ID_RE.match(vid):
+        return None
+    title_obj = vr.get("title") or {}
+    title = str(title_obj.get("simpleText") or "").strip()
+    if not title:
+        runs = title_obj.get("runs") or []
+        title = "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    dur_text = str(((vr.get("lengthText") or {}).get("simpleText")) or "").strip()
+    dur_sec = parse_duration_text(dur_text)
+    views_text = str(((vr.get("shortViewCountText") or vr.get("viewCountText") or {}).get("simpleText")) or "").strip()
+    return {
+        "video_id": vid,
+        "title": title,
+        "duration_sec": dur_sec,
+        "views_text": views_text,
+    }
+
+
+def parse_channel_videos_initial_data(data: dict[str, Any], *, limit: int = 25) -> Optional[ChannelListing]:
+    """Parse YouTube channel /videos ytInitialData without spawning yt-dlp."""
+    if not isinstance(data, dict):
+        return None
+    meta = (data.get("metadata") or {}).get("channelMetadataRenderer") or {}
+    cid = str(meta.get("externalId") or "").strip()
+    if not CHANNEL_ID_RE.match(cid):
+        cid = ""
+    title = str(meta.get("title") or "").strip()
+    description = str(meta.get("description") or "").strip()
+    vanity = str(meta.get("vanityChannelUrl") or "")
+    handle = extract_handle_from_base_url(vanity)
+
+    subscriber_count = 0
+    video_count_est = 0
+    hdr = data.get("header") or {}
+    phvm = ((hdr.get("pageHeaderRenderer") or {}).get("content") or {}).get("pageHeaderViewModel") or {}
+    if not title:
+        title = str((((phvm.get("title") or {}).get("dynamicTextViewModel") or {}).get("text") or {}).get("content") or "").strip()
+    meta_rows = (((phvm.get("metadata") or {}).get("contentMetadataViewModel") or {}).get("metadataRows")) or []
+    for row in meta_rows:
+        if not isinstance(row, dict):
+            continue
+        for part in row.get("metadataParts") or []:
+            if not isinstance(part, dict):
+                continue
+            txt = str((part.get("text") or {}).get("content") or "").strip()
+            a11y = str(part.get("accessibilityLabel") or "").strip()
+            if txt.startswith("@") and not handle:
+                handle = normalize_handle(txt)
+            src = a11y or txt
+            low = src.lower()
+            if "subscriber" in low or "订阅" in src or "訂閱" in src or "登録者" in src or "abonn" in low:
+                m_sub = re.search(r"(\d+(?:[.,]\d+)?\s*(?:billion|million|thousand|万|億|亿|[KMB])?)\s*(?:subscriber|订阅|訂閱|登録|abonn)", src, re.IGNORECASE)
+                if m_sub:
+                    subscriber_count = max(subscriber_count, _parse_compact_count(m_sub.group(1)))
+            if "video" in low or "视频" in src or "影片" in src or "本" in src or "vidéo" in low:
+                m_vid = re.search(r"(\d+(?:[.,]\d+)?\s*(?:billion|million|thousand|万|億|亿|[KMB])?)\s*(?:video|视频|影片|本|vidéo)", src, re.IGNORECASE)
+                if m_vid:
+                    video_count_est = max(video_count_est, _parse_compact_count(m_vid.group(1)))
+
+    c4 = hdr.get("c4TabbedHeaderRenderer") or {}
+    if not subscriber_count:
+        sub_txt = str((c4.get("subscriberCountText") or {}).get("simpleText") or "")
+        if sub_txt:
+            subscriber_count = _parse_compact_count(sub_txt)
+
+    tabs = ((data.get("contents") or {}).get("twoColumnBrowseResultsRenderer") or {}).get("tabs") or []
+    grid_items: list[Any] = []
+    for tab in tabs:
+        tr = (tab or {}).get("tabRenderer") if isinstance(tab, dict) else None
+        if not isinstance(tr, dict):
+            continue
+        if tr.get("selected") or str(tr.get("title") or "").lower() in ("videos", "视频", "影片", "動画", "vidéos"):
+            grid = ((tr.get("content") or {}).get("richGridRenderer") or {}).get("contents") or []
+            if grid:
+                grid_items = grid
+                if tr.get("selected"):
+                    break
+
+    videos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in grid_items:
+        if len(videos) >= max(1, int(limit)):
+            break
+        if not isinstance(item, dict):
+            continue
+        content = (item.get("richItemRenderer") or {}).get("content") or {}
+        if not isinstance(content, dict):
+            continue
+        if "lockupViewModel" in content and isinstance(content["lockupViewModel"], dict):
+            rv = _parse_lockup_view_model(content["lockupViewModel"])
+            if rv and rv.video_id not in seen:
+                seen.add(rv.video_id)
+                videos.append(
+                    {
+                        "video_id": rv.video_id,
+                        "title": rv.title,
+                        "duration_sec": rv.duration_sec,
+                        "views_text": rv.views_text or rv.channel_title,
+                    }
+                )
+        elif "videoRenderer" in content and isinstance(content["videoRenderer"], dict):
+            vd = _parse_video_renderer(content["videoRenderer"])
+            if vd and vd["video_id"] not in seen:
+                seen.add(vd["video_id"])
+                videos.append(vd)
+
+    if not videos and not cid and not title:
+        return None
+    return ChannelListing(
+        channel_id=cid,
+        handle=handle,
+        title=title,
+        description=description,
+        subscriber_count=subscriber_count,
+        video_count_est=max(video_count_est, len(videos)),
+        videos=videos,
+    )
+
+
 def parse_continuation_payload(payload: dict[str, Any]) -> tuple[list[RelatedVideo], str]:
     items: list[Any] = []
     for ep in payload.get("onResponseReceivedEndpoints") or []:
@@ -597,6 +741,35 @@ class YouTubeDiscoveryClient:
         if not target:
             raise ValueError("empty channel_url")
         max_items = int(limit or self.config.channel_sample_limit)
+
+        # Fast path: direct HTTP GET of /videos HTML parsing ytInitialData (reuses session & TLS)
+        try:
+            resp = self.session.get(target, timeout=25)
+            _check_response_safety(resp.url, resp.status_code, resp.text)
+            if resp.status_code == 404:
+                raise RuntimeError("channel 404 does not exist")
+            if resp.status_code == 200:
+                init_data = extract_yt_initial_data(resp.text)
+                if init_data:
+                    alerts = init_data.get("alerts") or []
+                    for al in alerts:
+                        al_txt = json.dumps(al, ensure_ascii=False).lower()
+                        if "does not exist" in al_txt or "terminated" in al_txt or "no longer available" in al_txt:
+                            raise RuntimeError("channel does not exist or terminated")
+                    parsed = parse_channel_videos_initial_data(init_data, limit=max_items)
+                    if parsed is not None and parsed.videos:
+                        if not parsed.handle and "/@" in target:
+                            parsed.handle = extract_handle_from_base_url(target)
+                        return parsed
+        except CircuitBreakError:
+            raise
+        except RuntimeError as exc:
+            if any(x in str(exc).lower() for x in ("404", "does not exist", "terminated")):
+                raise
+        except Exception:
+            pass
+
+        # Fallback: yt-dlp --flat-playlist
         cmd = [
             *self._ytdlp_base_cmd(),
             "--flat-playlist",
