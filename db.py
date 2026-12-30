@@ -134,6 +134,37 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at TEXT NOT NULL,
   finished_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS sample_clips (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_key TEXT NOT NULL,
+  channel_id TEXT NOT NULL DEFAULT '',
+  channel_title TEXT NOT NULL DEFAULT '',
+  channel_url TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT '',
+  video_id TEXT NOT NULL,
+  video_url TEXT NOT NULL DEFAULT '',
+  section_start_sec REAL NOT NULL DEFAULT 0.0,
+  section_end_sec REAL NOT NULL DEFAULT 0.0,
+  duration_sec REAL NOT NULL DEFAULT 0.0,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  fps REAL NOT NULL DEFAULT 0.0,
+  has_audio INTEGER NOT NULL DEFAULT 0,
+  vcodec TEXT NOT NULL DEFAULT '',
+  acodec TEXT NOT NULL DEFAULT '',
+  size_mb REAL NOT NULL DEFAULT 0.0,
+  static_score REAL NOT NULL DEFAULT 0.0,
+  face_p50 REAL NOT NULL DEFAULT 0.0,
+  rel_path TEXT NOT NULL DEFAULT '',
+  abs_path TEXT NOT NULL DEFAULT '',
+  batch_name TEXT NOT NULL DEFAULT '',
+  recorded_at TEXT NOT NULL,
+  UNIQUE (video_id, section_start_sec, section_end_sec)
+);
+CREATE INDEX IF NOT EXISTS idx_sample_clips_channel ON sample_clips(channel_key);
+CREATE INDEX IF NOT EXISTS idx_sample_clips_category ON sample_clips(category, language);
 """
 
 
@@ -1063,6 +1094,159 @@ class DiscoveryDB:
             ).fetchall()
         return [_row_to_dict(r) or {} for r in rows]
 
+    def upsert_sample_clip(
+        self,
+        *,
+        channel_key: str,
+        channel_id: str = "",
+        channel_title: str = "",
+        channel_url: str = "",
+        category: str = "",
+        language: str = "",
+        video_id: str,
+        video_url: str = "",
+        section_start_sec: float = 0.0,
+        section_end_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        width: int = 0,
+        height: int = 0,
+        fps: float = 0.0,
+        has_audio: bool = False,
+        vcodec: str = "",
+        acodec: str = "",
+        size_mb: float = 0.0,
+        static_score: float = 0.0,
+        face_p50: float = 0.0,
+        rel_path: str = "",
+        abs_path: str = "",
+        batch_name: str = "",
+    ) -> bool:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                INSERT INTO sample_clips(
+                  channel_key, channel_id, channel_title, channel_url,
+                  category, language, video_id, video_url,
+                  section_start_sec, section_end_sec, duration_sec,
+                  width, height, fps, has_audio, vcodec, acodec, size_mb,
+                  static_score, face_p50, rel_path, abs_path, batch_name, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id, section_start_sec, section_end_sec) DO UPDATE SET
+                  channel_key = excluded.channel_key,
+                  channel_id = excluded.channel_id,
+                  channel_title = excluded.channel_title,
+                  channel_url = excluded.channel_url,
+                  category = excluded.category,
+                  language = excluded.language,
+                  video_url = excluded.video_url,
+                  duration_sec = excluded.duration_sec,
+                  width = excluded.width,
+                  height = excluded.height,
+                  fps = excluded.fps,
+                  has_audio = excluded.has_audio,
+                  vcodec = excluded.vcodec,
+                  acodec = excluded.acodec,
+                  size_mb = excluded.size_mb,
+                  static_score = excluded.static_score,
+                  face_p50 = excluded.face_p50,
+                  rel_path = excluded.rel_path,
+                  abs_path = excluded.abs_path,
+                  batch_name = excluded.batch_name,
+                  recorded_at = excluded.recorded_at
+                """,
+                (
+                    channel_key,
+                    channel_id,
+                    channel_title,
+                    channel_url,
+                    category,
+                    language,
+                    video_id,
+                    video_url,
+                    float(section_start_sec or 0.0),
+                    float(section_end_sec or 0.0),
+                    float(duration_sec or 0.0),
+                    int(width or 0),
+                    int(height or 0),
+                    float(fps or 0.0),
+                    1 if has_audio else 0,
+                    vcodec,
+                    acodec,
+                    float(size_mb or 0.0),
+                    float(static_score or 0.0),
+                    float(face_p50 or 0.0),
+                    rel_path,
+                    abs_path,
+                    batch_name,
+                    now,
+                ),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def import_sample_clips_manifest(self, manifest_path: Path, *, batch_name: str = "") -> int:
+        mpath = Path(manifest_path).resolve()
+        root = mpath.parent
+        items = json.loads(mpath.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            raise ValueError("manifest JSON must be a list")
+        eff_batch = batch_name or root.name
+        imported = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("video_id") or "").strip()
+            if not vid:
+                continue
+            rel = str(item.get("filename") or item.get("rel_path") or "").strip()
+            abs_p = str((root / rel).resolve()) if rel else str(item.get("abs_path") or "")
+            cid = str(item.get("channel_id") or "").strip()
+            ckey = make_channel_key(channel_id=cid, fallback=str(item.get("channel_url") or ""))
+            self.upsert_sample_clip(
+                channel_key=ckey,
+                channel_id=cid,
+                channel_title=str(item.get("channel_title") or ""),
+                channel_url=str(item.get("channel_url") or ""),
+                category=str(item.get("category") or ""),
+                language=str(item.get("language") or ""),
+                video_id=vid,
+                video_url=str(item.get("video_url") or f"https://www.youtube.com/watch?v={vid}"),
+                section_start_sec=float(item.get("section_start_sec") or 0.0),
+                section_end_sec=float(item.get("section_end_sec") or 0.0),
+                duration_sec=float(item.get("duration_sec") or 0.0),
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+                fps=float(item.get("fps") or 0.0),
+                has_audio=bool(item.get("has_audio")),
+                vcodec=str(item.get("vcodec") or ""),
+                acodec=str(item.get("acodec") or ""),
+                size_mb=float(item.get("size_mb") or 0.0),
+                static_score=float(item.get("static_score") or 0.0),
+                face_p50=float(item.get("face_p50") or 0.0),
+                rel_path=rel,
+                abs_path=abs_p,
+                batch_name=eff_batch,
+            )
+            imported += 1
+        return imported
+
+    def list_sample_clips(self, *, category: str = "", batch_name: str = "") -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        args: list[Any] = []
+        if category:
+            clauses.append("category = ?")
+            args.append(category)
+        if batch_name:
+            clauses.append("batch_name = ?")
+            args.append(batch_name)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM sample_clips WHERE {' AND '.join(clauses)} ORDER BY category, id",
+                args,
+            ).fetchall()
+        return [_row_to_dict(r) or {} for r in rows]
+
     # ── Keywords & Runs ────────────────────────────────────────────────────
 
     def has_keyword_run(self, query: str, content_kind: str, language: str) -> bool:
@@ -1263,6 +1447,7 @@ class DiscoveryDB:
             ).fetchall()
             edge_cnt = self.conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
             seed_cnt = self.conn.execute("SELECT COUNT(*) FROM seeds").fetchone()[0]
+            sample_clip_cnt = self.conn.execute("SELECT COUNT(*) FROM sample_clips").fetchone()[0]
             top_sources = self.conn.execute(
                 """
                 SELECT e.from_channel_key AS source_key,
@@ -1285,6 +1470,7 @@ class DiscoveryDB:
         return {
             "seeds": int(seed_cnt or 0),
             "edges": int(edge_cnt or 0),
+            "sample_clips": int(sample_clip_cnt or 0),
             "channels": {
                 "total": n(ch_row, "total"),
                 "from_links_db": n(ch_row, "from_links_db"),

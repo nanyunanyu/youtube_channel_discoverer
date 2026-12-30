@@ -62,3 +62,47 @@ def test_next_pending_video_respects_per_channel_cap_and_excluded(tmp_path: Path
         # Should stop picking UC1111... once videos_expanded_count reaches 1
         second = db.next_pending_video(max_depth=3, max_videos_per_channel=1)
         assert second is None
+
+
+def test_sample_clips_manifest_import_idempotent(tmp_path: Path):
+    import json
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "category": "conversation",
+                    "channel_title": "Demo Conv",
+                    "channel_id": "UC111111111111111111",
+                    "channel_url": "https://www.youtube.com/channel/UC111111111111111111",
+                    "language": "zh",
+                    "video_id": "abc12345678",
+                    "video_url": "https://www.youtube.com/watch?v=abc12345678&t=10s",
+                    "section_start_sec": 10.0,
+                    "section_end_sec": 22.0,
+                    "duration_sec": 12.0,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30.0,
+                    "has_audio": True,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "size_mb": 2.5,
+                    "static_score": 98.0,
+                    "face_p50": 2.0,
+                    "filename": "conversation/01_demo.mp4",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with DiscoveryDB(tmp_path / "clips.db") as db:
+        assert db.import_sample_clips_manifest(manifest, batch_name="batch_test") == 1
+        assert db.import_sample_clips_manifest(manifest, batch_name="batch_test") == 1
+        rows = db.list_sample_clips(category="conversation")
+        assert len(rows) == 1
+        assert rows[0]["video_id"] == "abc12345678"
+        assert rows[0]["width"] == 1920
+        assert rows[0]["has_audio"] == 1
+        assert db.stats()["sample_clips"] == 1

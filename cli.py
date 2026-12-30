@@ -98,6 +98,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stats", help="查看当前发现库统计与象限分布")
     sub.add_parser("rescore", help="离线用新词表/新门槛重评此前因相关性分不足被拒的频道")
+    sp_imp = sub.add_parser("import-clips", help="将已下载切片目录的 manifest.json 写入 sample_clips 表")
+    sp_imp.add_argument("manifest", type=Path, help="manifest.json 路径")
+    sp_imp.add_argument("--batch-name", default="")
 
     sp_exp = sub.add_parser("export", help="导出候选频道 CSV 或 JSON")
     sp_exp.add_argument("--format", choices=("csv", "json"), default="csv")
@@ -133,6 +136,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with DiscoveryDB(cfg.discovery_db_path) as db:
         if args.command == "stats":
             _print_stats(db)
+            return 0
+        if args.command == "import-clips":
+            cnt = db.import_sample_clips_manifest(args.manifest, batch_name=args.batch_name)
+            print(json.dumps({"imported": cnt, "total_sample_clips": db.stats()["sample_clips"]}, ensure_ascii=False, indent=2))
             return 0
         if args.command == "rescore":
             res = rescore_rejected_channels(db, cfg)
