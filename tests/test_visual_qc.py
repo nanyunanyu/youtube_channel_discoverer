@@ -258,3 +258,58 @@ def test_measure_face_motion_rejects_static_avatar_and_allows_real_motion():
     assert w_live.clean_segments_count == 1
     assert w_live.uncut_segments[0].static_avatar_suspected is False
     assert w_live.best_frame_label.startswith("OK ")
+
+
+def test_pip_overlay_and_split_screen_hard_reject():
+    from youtube_channel_discoverer.visual_qc import analyze_continuous_window, detect_pip_overlay
+
+    # Build a 480x270 main frame with a persistent top-right floating PiP box containing a moving face
+    bg = np.full((270, 480, 3), (125, 110, 95), dtype=np.uint8)
+    frames_pip = []
+    frames_clean = []
+    for i in range(60):
+        # Clean full-screen frame: person on right side without any rectangular PiP border
+        fc = bg.copy()
+        shift = int(5 * np.sin(i * 0.4))
+        cv2.rectangle(fc, (365 + shift, 55), (415 + shift, 110), (140, 120, 100), -1)
+        frames_clean.append(fc)
+
+        # PiP frame: dark inset box at x=[325..460], y=[20..150] with bright crisp border
+        fp = bg.copy()
+        cv2.rectangle(fp, (325, 20), (460, 150), (35, 35, 40), -1)
+        cv2.rectangle(fp, (325, 20), (460, 150), (225, 225, 225), 2)
+        cv2.rectangle(fp, (365 + shift, 55), (415 + shift, 110), (185, 165, 150), -1)
+        frames_pip.append(fp)
+
+    fg_map = {i: [(365.0, 55.0, 50.0, 55.0)] for i in range(0, 60, 5)}
+    assert detect_pip_overlay(frames_pip, fg_map) is True
+    assert detect_pip_overlay(frames_clean, fg_map) is False
+
+    class _PipFaceStub:
+        def detect(self, _frame):
+            return [(365.0, 55.0, 50.0, 55.0, 0.96)]
+
+    times = [i / 10.0 for i in range(60)]
+    w_pip = analyze_continuous_window(frames_pip, times, target_kind="object_interaction", detector=_PipFaceStub())  # type: ignore[arg-type]
+    assert w_pip.clean_segments_count == 0
+    assert w_pip.uncut_segments[0].pip_suspected is True
+    assert w_pip.best_frame_label.startswith("PIP ")
+
+    # Split-screen must also hard-fail when fail_on_split_screen=True
+    split_frames = []
+    for i in range(60):
+        sf = np.full((270, 480, 3), 70, dtype=np.uint8)
+        sf[:, 240:] = 200
+        sh = int(5 * np.sin(i * 0.4))
+        cv2.rectangle(sf, (80 + sh, 80), (140 + sh, 150), (170, 150, 130), -1)
+        cv2.rectangle(sf, (320 + sh, 80), (380 + sh, 150), (90, 80, 70), -1)
+        split_frames.append(sf)
+
+    class _SplitFaceStub:
+        def detect(self, _frame):
+            return [(80.0, 80.0, 60.0, 70.0, 0.96), (320.0, 80.0, 60.0, 70.0, 0.95)]
+
+    w_split = analyze_continuous_window(split_frames, times, target_kind="conversation", detector=_SplitFaceStub())  # type: ignore[arg-type]
+    assert w_split.clean_segments_count == 0
+    assert w_split.uncut_segments[0].split_screen_suspected is True
+    assert w_split.best_frame_label.startswith("SPLIT ")

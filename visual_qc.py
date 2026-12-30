@@ -66,6 +66,10 @@ class VisualThresholds:
     face_motion_pixel_diff: float = 6.0
     min_face_motion_pairs: int = 3
 
+    # Hard rejection toggles for split-screen & corner Picture-in-Picture (PiP) overlays
+    fail_on_split_screen: bool = True
+    fail_on_pip: bool = True
+
 
 @dataclass
 class FaceBox:
@@ -113,6 +117,7 @@ class SegmentVisualResult:
     face_motion_mad: float = -1.0
     face_motion_active: float = -1.0
     static_avatar_suspected: bool = False
+    pip_suspected: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +133,7 @@ class SegmentVisualResult:
             "person_ok": self.person_ok,
             "person_note": self.person_note,
             "split_screen_suspected": self.split_screen_suspected,
+            "pip_suspected": self.pip_suspected,
             "face_motion_mad": round(self.face_motion_mad, 3),
             "face_motion_active": round(self.face_motion_active, 4),
             "static_avatar_suspected": self.static_avatar_suspected,
@@ -618,6 +624,196 @@ def detect_split_screen(frames: Sequence[np.ndarray]) -> bool:
     return _has_locked_cluster(vert_positions) or _has_locked_cluster(horiz_positions)
 
 
+def detect_pip_overlay(
+    frames: Sequence[np.ndarray],
+    fg_boxes_by_idx: dict[int, list[tuple[float, float, float, float]]],
+) -> bool:
+    """Detect a persistent pixel-locked rectangular Picture-in-Picture (PiP) overlay box.
+
+    Checks whether a foreground face sits inside a smaller rectangular inset near a frame
+    corner/edge bordered by >= 2 orthogonal sharp pixel-locked lines (strong mean gradient,
+    >= 72% edge continuity, consistent across >= 60% of sampled frames).
+    """
+    if len(frames) < 2:
+        return False
+    all_fg = [box for boxes in fg_boxes_by_idx.values() for box in boxes]
+    if not all_fg:
+        return False
+
+    picks = [frames[i] for i in np.linspace(0, len(frames) - 1, num=min(5, len(frames)), dtype=int)]
+    grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32) for f in picks]
+    h, w = grays[0].shape
+    if w < 120 or h < 90:
+        return False
+
+    med = np.median(np.stack(grays, axis=0), axis=0)
+    gx_med = np.abs(np.diff(med, axis=1))
+    gy_med = np.abs(np.diff(med, axis=0))
+    need = max(2, math.ceil(len(grays) * 0.6))
+
+    def _edge_locked_x(x_pos: int, y0: int, y1: int) -> bool:
+        if x_pos < 2 or x_pos >= w - 2 or y1 - y0 < 30:
+            return False
+        seg_med = gx_med[y0:y1, x_pos]
+        if float(np.mean(seg_med)) < 16.0 or float(np.mean(seg_med > 10.0)) < 0.72:
+            return False
+        hits = 0
+        for g in grays:
+            gx = np.abs(np.diff(g[y0:y1, max(0, x_pos - 2) : min(w - 1, x_pos + 3)], axis=1))
+            if gx.size and float(np.max(np.mean(gx, axis=0))) >= 14.0:
+                col_idx = int(np.argmax(np.mean(gx, axis=0)))
+                if float(np.mean(gx[:, col_idx] > 10.0)) >= 0.68:
+                    hits += 1
+        return hits >= need
+
+    def _edge_locked_y(y_pos: int, x0: int, x1: int) -> bool:
+        if y_pos < 2 or y_pos >= h - 2 or x1 - x0 < 30:
+            return False
+        seg_med = gy_med[y_pos, x0:x1]
+        if float(np.mean(seg_med)) < 16.0 or float(np.mean(seg_med > 10.0)) < 0.72:
+            return False
+        hits = 0
+        for g in grays:
+            gy = np.abs(np.diff(g[max(0, y_pos - 2) : min(h - 1, y_pos + 3), x0:x1], axis=0))
+            if gy.size and float(np.max(np.mean(gy, axis=1))) >= 14.0:
+                row_idx = int(np.argmax(np.mean(gy, axis=1)))
+                if float(np.mean(gy[row_idx, :] > 10.0)) >= 0.68:
+                    hits += 1
+        return hits >= need
+
+    centers: list[tuple[float, float, float, float]] = []
+    for bx, by, bw, bh in all_fg:
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        if not any(abs(cx - ec[0]) < 24 and abs(cy - ec[1]) < 24 for ec in centers):
+            centers.append((cx, cy, bw, bh))
+
+    min_box_w, max_box_w = int(w * 0.14), int(w * 0.50)
+    min_box_h, max_box_h = int(h * 0.16), int(h * 0.58)
+    edge_margin_x, edge_margin_y = int(w * 0.08), int(h * 0.10)
+
+    for cx, cy, bw, bh in centers:
+        in_left = cx < w * 0.42
+        in_right = cx > w * 0.58
+        in_top = cy < h * 0.48
+        in_bottom = cy > h * 0.52
+        if not ((in_left or in_right) and (in_top or in_bottom)):
+            continue
+
+        vx_lo = int(cx + bw * 0.45) if in_left else max(4, int(cx - max_box_w * 0.85))
+        vx_hi = min(w - 5, int(cx + max_box_w * 0.85)) if in_left else int(cx - bw * 0.45)
+        hy_lo = int(cy + bh * 0.45) if in_top else max(4, int(cy - max_box_h * 0.85))
+        hy_hi = min(h - 5, int(cy + max_box_h * 0.85)) if in_top else int(cy - bh * 0.45)
+        if vx_hi <= vx_lo + 4 or hy_hi <= hy_lo + 4:
+            continue
+
+        ys_cand = (0, min(h, int(cy + max_box_h * 0.7))) if in_top else (max(0, int(cy - max_box_h * 0.7)), h)
+        xs_cand = (0, min(w, int(cx + max_box_w * 0.7))) if in_left else (max(0, int(cx - max_box_w * 0.7)), w)
+
+        # Pick top-K well-separated candidate vertical/horizontal edge lines so nearby objects (e.g. a phone) don't shadow the real PiP border
+        def _top_v_edges(y0: int, y1: int, x0: int, x1: int, k: int = 3) -> list[int]:
+            patch = gx_med[y0:y1, x0:x1]
+            if patch.size == 0:
+                return []
+            means = np.mean(patch, axis=0)
+            conts = np.mean(patch > 10.0, axis=0)
+            scores = (conts ** 2) * np.minimum(means, 60.0)
+            chosen: list[int] = []
+            for rel in np.argsort(scores)[::-1]:
+                if scores[rel] <= 0:
+                    break
+                pos = x0 + int(rel)
+                if all(abs(pos - c) >= 12 for c in chosen):
+                    chosen.append(pos)
+                    if len(chosen) >= k:
+                        break
+            return chosen
+
+        def _best_h_edge(y0: int, y1: int, x0: int, x1: int) -> int:
+            patch = gy_med[y0:y1, x0:x1]
+            if patch.size == 0:
+                return y0
+            means = np.mean(patch, axis=1)
+            conts = np.mean(patch > 10.0, axis=1)
+            scores = (conts ** 2) * np.minimum(means, 60.0)
+            return y0 + int(np.argmax(scores))
+
+        y_inner_lo = int(cy + bh * 0.45) if in_top else max(4, int(cy - max_box_h * 0.85))
+        y_inner_hi = min(h - 5, int(cy + max_box_h * 0.85)) if in_top else int(cy - bh * 0.45)
+        x_inner_lo = int(cx + bw * 0.45) if in_left else max(4, int(cx - max_box_w * 0.85))
+        x_inner_hi = min(w - 5, int(cx + max_box_w * 0.85)) if in_left else int(cx - bw * 0.45)
+        if x_inner_hi <= x_inner_lo + 4 or y_inner_hi <= y_inner_lo + 4:
+            continue
+
+        y_local_0 = max(0, int(cy - max_box_h * 0.35))
+        y_local_1 = min(h, int(cy + max_box_h * 0.45))
+        x_local_0 = max(0, int(cx - max_box_w * 0.35))
+        x_local_1 = min(w, int(cx + max_box_w * 0.35))
+
+        init_hy = _best_h_edge(y_inner_lo, y_inner_hi, x_local_0, x_local_1)
+        cand_vxs = _top_v_edges(y_local_0, y_local_1, x_inner_lo, x_inner_hi, k=3)
+        outer_x = 0 if in_left else w - 1
+        outer_y = 0 if in_top else h - 1
+
+        for best_vx in cand_vxs:
+            span_x0, span_x1 = (outer_x, best_vx) if in_left else (best_vx, outer_x)
+            span_y0, span_y1 = (outer_y, init_hy) if in_top else (init_hy, outer_y)
+
+            # Snap outer horizontal edge (allows floating PiP boxes slightly off frame border)
+            if in_top:
+                oy_hi = max(2, min(init_hy - min_box_h, int(cy - bh * 0.45)))
+                if oy_hi > 4:
+                    cand_oy = _best_h_edge(2, oy_hi, span_x0, span_x1)
+                    if float(np.mean(gy_med[cand_oy, span_x0:span_x1])) >= 14.0 and float(np.mean(gy_med[cand_oy, span_x0:span_x1] > 10.0)) >= 0.62:
+                        span_y0 = cand_oy
+            else:
+                oy_lo = min(h - 3, max(init_hy + min_box_h, int(cy + bh * 0.45)))
+                if oy_lo < h - 5:
+                    cand_oy = _best_h_edge(oy_lo, h - 2, span_x0, span_x1)
+                    if float(np.mean(gy_med[cand_oy, span_x0:span_x1])) >= 14.0 and float(np.mean(gy_med[cand_oy, span_x0:span_x1] > 10.0)) >= 0.62:
+                        span_y1 = cand_oy
+
+            # Snap outer vertical edge using the tightened [span_y0, span_y1] interval
+            if in_left:
+                ox_hi = max(2, min(best_vx - min_box_w, int(cx - bw * 0.45)))
+                if ox_hi > 4:
+                    cands_ox = _top_v_edges(span_y0, span_y1, 2, ox_hi, k=1)
+                    if cands_ox:
+                        cand_ox = cands_ox[0]
+                        if float(np.mean(gx_med[span_y0:span_y1, cand_ox])) >= 12.0 and float(np.mean(gx_med[span_y0:span_y1, cand_ox] > 10.0)) >= 0.62:
+                            span_x0 = cand_ox
+            else:
+                ox_lo = min(w - 3, max(best_vx + min_box_w, int(cx + bw * 0.45)))
+                if ox_lo < w - 5:
+                    cands_ox = _top_v_edges(span_y0, span_y1, ox_lo, w - 2, k=1)
+                    if cands_ox:
+                        cand_ox = cands_ox[0]
+                        if float(np.mean(gx_med[span_y0:span_y1, cand_ox])) >= 12.0 and float(np.mean(gx_med[span_y0:span_y1, cand_ox] > 10.0)) >= 0.62:
+                            span_x1 = cand_ox
+
+            best_hy = _best_h_edge(y_inner_lo, y_inner_hi, span_x0, span_x1)
+            if in_top:
+                span_y1 = best_hy
+            else:
+                span_y0 = best_hy
+
+            box_w = span_x1 - span_x0
+            box_h = span_y1 - span_y0
+            if not (min_box_w <= box_w <= max_box_w and min_box_h <= box_h <= max_box_h):
+                continue
+            if (box_w * box_h) > 0.34 * w * h:
+                continue
+
+            near_x_edge = span_x0 <= edge_margin_x or (w - span_x1) <= edge_margin_x
+            near_y_edge = span_y0 <= edge_margin_y or (h - span_y1) <= edge_margin_y
+            if not (near_x_edge or near_y_edge):
+                continue
+
+            if _edge_locked_x(best_vx, span_y0, span_y1) and _edge_locked_y(best_hy, span_x0, span_x1):
+                return True
+
+    return False
+
+
 def measure_face_motion(
     frames: Sequence[np.ndarray],
     fg_boxes_by_idx: dict[int, list[tuple[float, float, float, float]]],
@@ -801,8 +997,15 @@ def analyze_continuous_window(
         if static_avatar:
             person_ok = False
             person_note = f"static_avatar(人脸帧差{face_mad:.2f},活跃像素{face_active:.1%})"
-        split_suspected = detect_split_screen(sub_frames) if target_kind == "conversation" else False
-        passed = stability.is_static and person_ok and (not static_avatar)
+        split_suspected = detect_split_screen(sub_frames)
+        pip_suspected = detect_pip_overlay(sub_frames, fg_boxes_by_sample)
+        passed = (
+            stability.is_static
+            and person_ok
+            and (not static_avatar)
+            and (not (thresholds.fail_on_split_screen and split_suspected))
+            and (not (thresholds.fail_on_pip and pip_suspected))
+        )
         seg_res = SegmentVisualResult(
             start_sec=start_offset_sec + float(sub_times[0]),
             end_sec=start_offset_sec + float(sub_times[-1]),
@@ -822,6 +1025,7 @@ def analyze_continuous_window(
             face_motion_mad=face_mad,
             face_motion_active=face_active,
             static_avatar_suspected=static_avatar,
+            pip_suspected=pip_suspected,
         )
         segments.append(seg_res)
         if passed:
@@ -838,13 +1042,19 @@ def analyze_continuous_window(
             tag = "OK"
         elif best_seg.static_avatar_suspected:
             tag = "STAT"
+        elif best_seg.pip_suspected:
+            tag = "PIP"
+        elif best_seg.split_screen_suspected:
+            tag = "SPLIT"
         elif not best_seg.stability.is_static:
             tag = "UNST"
         else:
             tag = "FACE"
         label = f"{tag} st={best_seg.stability.static_score:.0f} f={fg_n} cut={len(cuts)} {best_seg.duration_sec:.1f}s"
-        if best_seg.split_screen_suspected:
+        if best_seg.split_screen_suspected and tag != "SPLIT":
             label += " SPLIT?"
+        if best_seg.pip_suspected and tag != "PIP":
+            label += " PIP?"
         best_frame = frames[best_seg.mid_frame_idx]
         best_faces = best_seg.mid_faces
         best_passed = best_seg.passed

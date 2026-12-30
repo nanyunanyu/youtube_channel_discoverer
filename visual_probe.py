@@ -315,6 +315,8 @@ def probe_channel_visual(
     ratio_ge2 = sum(1 for c in all_face_counts if c >= 2) / len(all_face_counts) if all_face_counts else 0.0
     p50 = float(statistics.median(all_face_counts)) if all_face_counts else 0.0
     split_suspected = any(seg.split_screen_suspected for seg in all_segs)
+    pip_suspected = any(seg.pip_suspected for seg in all_segs)
+    static_avatar_suspected = any(seg.static_avatar_suspected for seg in all_segs)
 
     # Channel verdict: finding >= 1 clean >=5s uncut static segment with valid person count passes!
     if clean_cnt >= 1:
@@ -344,17 +346,25 @@ def probe_channel_visual(
             if not any(s.stability.is_static for s in all_segs):
                 reasons.append(f"机位不稳(均稳{avg_static:.0f})")
             if not any(s.person_ok for s in all_segs):
-                if target_kind == "object_interaction" and ratio_eq0 >= 0.70:
+                if static_avatar_suspected:
+                    reasons.append("静止动画/插画")
+                elif target_kind == "object_interaction" and ratio_eq0 >= 0.70:
                     reasons.append(f"pov_no_face(0人脸{ratio_eq0:.0%})")
                 elif target_kind == "conversation":
                     reasons.append(f"人数不足(≥2人仅{ratio_ge2:.0%})")
                 else:
                     reasons.append(f"人数不符(=1人{ratio_eq1:.0%},≥2人{ratio_ge2:.0%})")
+            if split_suspected:
+                reasons.append("分屏")
+            if pip_suspected:
+                reasons.append("画中画(PiP)")
             if not reasons:
                 reasons.append("稳定与人数未同时满足")
         note = "未过：" + "；".join(reasons)
-    if split_suspected:
+    if split_suspected and status == "pass":
         note += " [疑似分屏]"
+    if pip_suspected and status == "pass":
+        note += " [疑似画中画]"
 
     # Save up to 3 representative annotated thumbnails (prefer passed windows first)
     safe_dir = thumbs_root / _safe_dir_name(channel_key)
@@ -385,6 +395,8 @@ def probe_channel_visual(
         "ratio_eq1": round(ratio_eq1, 3),
         "ratio_ge2": round(ratio_ge2, 3),
         "split_screen_suspected": split_suspected,
+        "pip_suspected": pip_suspected,
+        "static_avatar_suspected": static_avatar_suspected,
         "uncut_segments": len(all_segs),
         "clean_ratio": round(clean_ratio, 3),
     }
