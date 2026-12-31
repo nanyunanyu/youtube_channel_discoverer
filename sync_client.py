@@ -669,7 +669,8 @@ def export_channels_xlsx(
         score = float(ch.get("relevance_score") or 0.0)
         kind_ord = 0 if kind == "conversation" else 1
         niche = _classify_object_niche(kind, str(ch.get("title") or ""), ch.get("sample_titles") or [], str(ch.get("description") or ""))
-        conv_note = "固定多人主持" if "固定多人主持" in f"{vnote} {tnote}" else ""
+        note_blob = f"{vnote} {tnote}"
+        conv_note = "固定多人主持" if "固定多人主持" in note_blob else ("单人主持" if "单人主持" in note_blob else "")
 
         if state == "rejected":
             if any(tag in rej for tag in ("街头采访", "涉政", "缺乏明确物体", "手中无实物", "硬负向")):
