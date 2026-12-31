@@ -372,6 +372,128 @@ def _classify_object_niche(kind: str, title: str, sample_titles: Sequence[str], 
     return ""
 
 
+def apply_screen_decisions(
+    db: DiscoveryDB,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Write screening decisions (通过/边缘待复核/已剔除) safely back to discovery.db.
+
+    Preserves existing manual approved/rejected/synced/skipped states unless force=True.
+    """
+    import re
+
+    stats = {
+        "total": 0,
+        "approved": 0,
+        "borderline": 0,
+        "rejected": 0,
+        "skipped_manual": 0,
+        "not_found": 0,
+    }
+    pass_tokens = {"通过", "pass", "approved", "pass_sidx"}
+    bord_tokens = {"边缘待复核", "边缘", "borderline"}
+    rej_tokens = {"已剔除", "驳回", "reject", "rejected", "fail"}
+
+    for rec in records:
+        stats["total"] += 1
+        row = None
+        db_id = rec.get("db_id") or rec.get("库内ID") or rec.get("id")
+        if db_id is not None and str(db_id).strip().isdigit():
+            raw = db.conn.execute("SELECT * FROM channels WHERE id = ?", (int(str(db_id).strip()),)).fetchone()
+            row = dict(raw) if raw else None
+        if not row:
+            cid = str(rec.get("channel_id") or "").strip()
+            ckey = str(rec.get("canonical_key") or "").strip()
+            if cid:
+                row = db.find_channel(channel_id=cid) or db.find_channel(canonical_key=cid)
+            if not row and ckey:
+                row = db.find_channel(canonical_key=ckey)
+        if not row:
+            stats["not_found"] += 1
+            continue
+
+        cur_state = str(row.get("state") or "")
+        if not force and cur_state not in {"candidate", "pending_review"}:
+            stats["skipped_manual"] += 1
+            continue
+
+        verdict = str(rec.get("最终结论") or rec.get("verdict") or rec.get("status") or "").strip().lower()
+        note = str(rec.get("sidx详情") or rec.get("visual_note") or rec.get("note") or rec.get("reason") or "").strip()
+        sidx_lbl = str(rec.get("sidx结果") or rec.get("sidx_status") or "").strip()
+        spec_str = str(rec.get("规格") or "").strip()
+        ckey = str(row["canonical_key"])
+
+        max_h = int(rec.get("max_height") or 0)
+        max_fps = float(rec.get("max_fps") or 0.0)
+        has_audio = bool(rec.get("has_audio")) if "has_audio" in rec else ("+音轨" in spec_str)
+        if not max_h and spec_str:
+            mh = re.search(r"(\d{3,4})p", spec_str)
+            mf = re.search(r"@(\d+(?:\.\d+)?)", spec_str)
+            if mh:
+                max_h = int(mh.group(1))
+            if mf:
+                max_fps = float(mf.group(1))
+
+        if verdict in pass_tokens:
+            stats["approved"] += 1
+            if not dry_run:
+                if max_h > 0:
+                    sp_stat = "pass" if (max_h >= 1080 and max_fps >= 23.9 and has_audio) else "fail"
+                    db.save_channel_spec_probe(
+                        ckey,
+                        spec_check_status=sp_stat,
+                        max_height=max_h,
+                        max_fps=max_fps,
+                        has_audio=has_audio,
+                        detail=spec_str,
+                    )
+                db.save_channel_visual(
+                    ckey,
+                    visual_status="pass",
+                    visual_score=float(rec.get("visual_score") or 90.0),
+                    clean_segments_count=int(rec.get("clean_segments_count") or 1),
+                    clean_seconds_total=float(rec.get("clean_seconds_total") or 5.0),
+                    note=note,
+                )
+                db.set_channel_review(ckey, state="approved", reject_reason="")
+        elif verdict in bord_tokens:
+            stats["borderline"] += 1
+            if not dry_run:
+                if max_h > 0:
+                    sp_stat = "pass" if (max_h >= 1080 and max_fps >= 23.9 and has_audio) else "fail"
+                    db.save_channel_spec_probe(
+                        ckey,
+                        spec_check_status=sp_stat,
+                        max_height=max_h,
+                        max_fps=max_fps,
+                        has_audio=has_audio,
+                        detail=spec_str,
+                    )
+                db.save_channel_visual(
+                    ckey,
+                    visual_status="borderline",
+                    visual_score=float(rec.get("visual_score") or 50.0),
+                    note=note,
+                )
+                db.set_channel_review(ckey, state="pending_review", reject_reason="")
+        elif verdict in rej_tokens:
+            stats["rejected"] += 1
+            if not dry_run:
+                reason = note[:200] or "自动筛查剔除"
+                if sidx_lbl.startswith("未测(初筛") or sidx_lbl.startswith("未测(故事板"):
+                    db.save_channel_thumb_screen(ckey, status="fail", note=reason[:300])
+                else:
+                    db.save_channel_visual(ckey, visual_status="fail", visual_score=0.0, note=reason)
+                db.set_channel_review(ckey, state="rejected", reject_reason=reason)
+        else:
+            stats["skipped_manual"] += 1
+
+    return stats
+
+
 def export_channels_xlsx(
     db: DiscoveryDB,
     output_path: Path,
@@ -381,12 +503,18 @@ def export_channels_xlsx(
     history_csv_path: Optional[Path] = None,
     append_history: bool = True,
     history_batch_label: str = "",
+    writeback_db: bool = False,
     exclude_source_xlsx: Optional[Path] = None,
     exclude_links_db_path: Optional[Path] = None,
     exclude_sample_clips: bool = True,
     include_review_sheets: bool = False,
+    require_visual_pass: bool = True,
 ) -> dict[str, Any]:
-    """Export clean 2-sheet styled Excel workbook (多人对话 / 物体交互) deduplicated against prior exports."""
+    """Export clean 2-sheet styled Excel workbook (多人对话 / 物体交互) deduplicated against prior exports.
+
+    By default require_visual_pass=True blocks channels that only passed 3-frame thumb screening
+    without sidx visual verification (visual_status='pass').
+    """
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -497,11 +625,12 @@ def export_channels_xlsx(
     kind_map = {"conversation": "多人对话频道", "object_interaction": "物体交互频道"}
     conv_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
     obj_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
-    ledger_meta_by_url: dict[str, tuple[str, str, str]] = {}
+    ledger_meta_by_url: dict[str, tuple[str, str, str, str]] = {}
     sheet2_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
     sheet3_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
     seen: set[str] = set()
     skipped_prior = 0
+    skipped_unverified = 0
 
     for ch in all_rows:
         if int(ch.get("in_links_db") or 0) == 1:
@@ -553,16 +682,22 @@ def export_channels_xlsx(
         if vstat == "pass":
             seen |= rids
             row_note = conv_note if kind == "conversation" else niche
-            ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""))
+            ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""), str(ch["canonical_key"]))
             (conv_rows if kind == "conversation" else obj_rows).append(((0 if row_note == "固定多人主持" else 1, 0, -score), kl, url, row_note))
         elif tstat == "pass" and vstat != "fail":
-            seen |= rids
-            if kind == "conversation":
-                row_note = conv_note
+            if require_visual_pass:
+                seen |= rids
+                skipped_unverified += 1
+                note = f"{niche}；3帧预筛通过(待sidx验证)" if niche else "3帧预筛通过(待sidx验证)"
+                sheet2_rows.append(((kind_ord, 1, -score), kl, url, note))
             else:
-                row_note = f"{niche}；3帧预筛通过(待视觉抽检)" if niche else "3帧预筛通过(待视觉抽检)"
-            ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""))
-            (conv_rows if kind == "conversation" else obj_rows).append(((0 if row_note == "固定多人主持" else 1, 1, -score), kl, url, row_note))
+                seen |= rids
+                if kind == "conversation":
+                    row_note = conv_note
+                else:
+                    row_note = f"{niche}；3帧预筛通过(待视觉抽检)" if niche else "3帧预筛通过(待视觉抽检)"
+                ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""), str(ch["canonical_key"]))
+                (conv_rows if kind == "conversation" else obj_rows).append(((0 if row_note == "固定多人主持" else 1, 1, -score), kl, url, row_note))
         elif vstat == "borderline":
             seen |= rids
             note = f"{niche}；仅1段≥5s达标" if niche else "仅1段≥5s达标"
@@ -646,7 +781,7 @@ def export_channels_xlsx(
             if need_header:
                 hw.writeheader()
             for _sk, kl, url, note in (*conv_rows, *obj_rows):
-                cid_v, h_v, title_v = ledger_meta_by_url.get(url, ("", "", ""))
+                cid_v, h_v, title_v, _ckey_v = ledger_meta_by_url.get(url, ("", "", "", ""))
                 hw.writerow({
                     "channel_id": cid_v,
                     "handle": h_v,
@@ -659,10 +794,24 @@ def export_channels_xlsx(
                 })
                 history_added += 1
 
+    db_written_approved = 0
+    if writeback_db and (conv_rows or obj_rows):
+        for _sk, _kl, url, _note in (*conv_rows, *obj_rows):
+            meta = ledger_meta_by_url.get(url)
+            if not meta:
+                continue
+            ckey_v = meta[3]
+            cur = db.find_channel(canonical_key=ckey_v)
+            if cur and str(cur.get("state") or "") in {"candidate", "pending_review"}:
+                db.set_channel_review(ckey_v, state="approved", reject_reason="")
+                db_written_approved += 1
+
     return {
         "output": str(dest),
         "skipped_prior": skipped_prior,
+        "skipped_unverified": skipped_unverified,
         "history_added": history_added,
+        "db_written_approved": db_written_approved,
         "conversation": len(conv_rows),
         "object_interaction": len(obj_rows),
         "sheet1": len(conv_rows) + len(obj_rows),

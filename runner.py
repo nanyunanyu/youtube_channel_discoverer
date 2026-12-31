@@ -781,6 +781,7 @@ def run_thumb_screen(
     only_pending_review: bool = True,
     thresholds: VisualThresholds = VisualThresholds(),
     enable_semantic: bool = True,
+    auto_update_state: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
     """Ultra-fast Tier-2.5 face visibility + optional semantic (AI illustration & hand-object) pre-screen."""
@@ -861,6 +862,7 @@ def run_visual_check(
     stop_after_clean: int = 1,
     thresholds: VisualThresholds = VisualThresholds(),
     enable_semantic: bool = True,
+    auto_update_state: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
     """Run remote sidx visual QC (cuts, camera stability, faces, AI illustration, hand-object) on candidates."""
@@ -938,6 +940,11 @@ def run_visual_check(
             details=summary.window_details,
             note=summary.note,
         )
+        if auto_update_state and str(ch.get("state") or "") in {"candidate", "pending_review"}:
+            if summary.visual_status == "pass":
+                db.set_channel_review(ckey, state="approved", reject_reason="")
+            elif summary.visual_status == "fail":
+                db.set_channel_review(ckey, state="rejected", reject_reason=f"sidx视觉质检未通过: {summary.note[:180]}")
         totals["checked"] += 1
         totals[summary.visual_status] = totals.get(summary.visual_status, 0) + 1
         icon = {"pass": "✓", "borderline": "△", "fail": "×", "error": "?"}.get(summary.visual_status, "?")

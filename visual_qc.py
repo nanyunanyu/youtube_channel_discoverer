@@ -64,7 +64,7 @@ class VisualThresholds:
     rel_max_face_ratio: float = 0.30
     conv_min_ge2_ratio: float = 0.60
     obj_min_eq1_ratio: float = 0.70
-    obj_max_ge2_ratio: float = 0.10
+    obj_max_ge2_ratio: float = 0.0  # strict single-person only for object_interaction
 
     # Stricter clear-face rules for object_interaction (blocks tiny/blurry faces, corner PiPs, food pareidolia)
     obj_min_face_height_ratio: float = 0.11

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from youtube_channel_discoverer.db import DiscoveryDB
 from youtube_channel_discoverer.sync_client import (
+    apply_screen_decisions,
     export_candidates_csv_bytes,
     export_channels_xlsx,
     load_links_db_records,
@@ -143,10 +144,18 @@ def test_export_channels_xlsx_deduplicates_prior_exports(tmp_path: Path):
         db.upsert_channel(channel_id="UCNEWCONV00000000001", handle="newconv", title="New Duo Podcast")
         db.save_channel_enrichment("UCNEWCONV00000000001", content_kind_guess="conversation", language_guess="en", relevance_score=88, passed_tier1=True)
         db.save_channel_thumb_screen("UCNEWCONV00000000001", status="pass", note="固定多人主持")
+        db.conn.execute("UPDATE channels SET visual_status='pass' WHERE channel_id='UCNEWCONV00000000001'")
 
         db.upsert_channel(channel_id="UCNEW000000000000001", handle="newgun", title="New Gun Review")
         db.save_channel_enrichment("UCNEW000000000000001", content_kind_guess="object_interaction", language_guess="en", relevance_score=90, passed_tier1=True)
         db.save_channel_thumb_screen("UCNEW000000000000001", status="pass", note="ok")
+        db.conn.execute("UPDATE channels SET visual_status='pass' WHERE channel_id='UCNEW000000000000001'")
+
+        # Unverified channel (only 3-frame thumb pass, visual_status='unknown') MUST be blocked by default!
+        db.upsert_channel(channel_id="UCUNVER0000000000001", handle="unvervlog", title="Solo Outdoor Vlog")
+        db.save_channel_enrichment("UCUNVER0000000000001", content_kind_guess="conversation", language_guess="en", relevance_score=92, passed_tier1=True)
+        db.save_channel_thumb_screen("UCUNVER0000000000001", status="pass", note="3帧预筛通过")
+        db.conn.commit()
 
         out_xlsx = exports_dir / "2026-12-31" / "纯新增通过_20261231_1500.xlsx"
         res = export_channels_xlsx(
@@ -156,6 +165,7 @@ def test_export_channels_xlsx_deduplicates_prior_exports(tmp_path: Path):
             exclude_exports_dir=exports_dir,
         )
         assert res["skipped_prior"] == 3
+        assert res["skipped_unverified"] == 1
         assert res["conversation"] == 1
         assert res["object_interaction"] == 1
         assert res["sheet1"] == 2
@@ -172,9 +182,20 @@ def test_export_channels_xlsx_deduplicates_prior_exports(tmp_path: Path):
         assert "枪械把玩" in str(ws_o["C2"].value)
 
         out_review = tmp_path / "review.xlsx"
-        export_channels_xlsx(db, out_review, exclude_xlsx_paths=[prior_xlsx], include_review_sheets=True)
+        r_rev = export_channels_xlsx(db, out_review, exclude_xlsx_paths=[prior_xlsx], include_review_sheets=True)
+        # Both unvervlog and histobj (when exclude_exports_dir is omitted) lack visual_status='pass'
+        assert r_rev["skipped_unverified"] == 2
         wb_r = openpyxl.load_workbook(out_review)
         assert wb_r.sheetnames == ["多人对话", "物体交互", "边缘候选", "已剔除(动画分屏PPT口播涉政等)"]
+        assert wb_r["边缘候选"]["B2"].value == "https://www.youtube.com/@unvervlog/videos"
+
+        # Opt-in allow unverified explicitly exports unvervlog (newconv/newgun are now skipped via out_xlsx in exports_dir)
+        r_unv = export_channels_xlsx(db, tmp_path / "unv.xlsx", exclude_xlsx_paths=[prior_xlsx], exclude_exports_dir=exports_dir, require_visual_pass=False)
+        assert r_unv["skipped_unverified"] == 0
+        assert r_unv["conversation"] == 1
+        assert r_unv["object_interaction"] == 0
+        wb_u = openpyxl.load_workbook(tmp_path / "unv.xlsx")
+        assert wb_u["多人对话"]["B2"].value == "https://www.youtube.com/@unvervlog/videos"
 
 
 def test_export_channels_xlsx_history_ledger_prevents_reexport(tmp_path: Path):
@@ -183,6 +204,8 @@ def test_export_channels_xlsx_history_ledger_prevents_reexport(tmp_path: Path):
         db.upsert_channel(channel_id="UCLEDGER000000000001", handle="ledch", title="Ledger Ch")
         db.save_channel_enrichment("UCLEDGER000000000001", content_kind_guess="conversation", language_guess="en", relevance_score=80, passed_tier1=True)
         db.save_channel_thumb_screen("UCLEDGER000000000001", status="pass", note="ok")
+        db.conn.execute("UPDATE channels SET visual_status='pass' WHERE channel_id='UCLEDGER000000000001'")
+        db.conn.commit()
 
         r1 = export_channels_xlsx(db, tmp_path / "run1.xlsx", history_csv_path=ledger, append_history=True)
         assert r1["conversation"] == 1
@@ -194,3 +217,28 @@ def test_export_channels_xlsx_history_ledger_prevents_reexport(tmp_path: Path):
         assert r2["skipped_prior"] == 1
         assert r2["conversation"] == 0
         assert r2["history_added"] == 0
+
+
+def test_apply_screen_decisions_preserves_manual_states(tmp_path: Path):
+    with DiscoveryDB(tmp_path / "wb.db") as db:
+        db.upsert_channel(channel_id="UCMAN000000000000001", handle="man", title="Manual")
+        db.set_channel_review("UCMAN000000000000001", state="approved", reject_reason="")
+        db.upsert_channel(channel_id="UCPASS00000000000001", handle="p1", title="Pass")
+        db.set_channel_review("UCPASS00000000000001", state="pending_review")
+        db.upsert_channel(channel_id="UCFAIL00000000000001", handle="f1", title="Fail")
+        db.set_channel_review("UCFAIL00000000000001", state="pending_review")
+
+        res = apply_screen_decisions(
+            db,
+            [
+                {"channel_id": "UCMAN000000000000001", "最终结论": "已剔除", "sidx详情": "should not override"},
+                {"channel_id": "UCPASS00000000000001", "最终结论": "通过", "sidx结果": "≥5s达标", "sidx详情": "ok", "规格": "1080p@30+音轨"},
+                {"channel_id": "UCFAIL00000000000001", "最终结论": "已剔除", "sidx结果": "未测(初筛剔除)", "sidx详情": "多人干扰"},
+            ],
+        )
+        assert res["skipped_manual"] == 1
+        assert res["approved"] == 1
+        assert res["rejected"] == 1
+        assert db.find_channel(channel_id="UCMAN000000000000001")["state"] == "approved"
+        assert db.find_channel(channel_id="UCPASS00000000000001")["state"] == "approved"
+        assert db.find_channel(channel_id="UCFAIL00000000000001")["state"] == "rejected"

@@ -23,7 +23,13 @@ from .face_bank_db import VALID_NAMESPACES
 from .face_bank_extract import DEFAULT_RECOGNIZER, RECOGNIZERS
 from .review_server import run_review_server
 from .runner import rescore_rejected_channels, run_batch, run_discover, run_enrich, run_keyword_search, run_thumb_screen, run_visual_check, seed_all, seed_curated_channels
-from .sync_client import export_candidates_csv_bytes, export_candidates_json, export_channels_xlsx, sync_channels_to_link_saver
+from .sync_client import (
+    apply_screen_decisions,
+    export_candidates_csv_bytes,
+    export_candidates_json,
+    export_channels_xlsx,
+    sync_channels_to_link_saver,
+)
 from .youtube_client import YouTubeDiscoveryClient
 
 
@@ -116,6 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_vis.add_argument("--segs-per-window", type=int, default=3)
     sp_vis.add_argument("--stop-after-clean", type=int, default=1, help="找到第 N 段 >=5s 达标段即提前结束（默认 1，传 0 扫完所有窗口）")
     sp_vis.add_argument("--no-semantic", action="store_true", help="跳过本地 SigLIP/YOLO11n-Pose 语义判定（AI插画/手持物品）")
+    sp_vis.add_argument("--no-writeback", action="store_true", help="只记录 visual_status，不自动回写 state(approved/rejected)")
+
+    sp_apply = sub.add_parser("apply-screen", help="将筛查结果 CSV/JSON 安全回写至 discovery.db（默认不覆盖已手动审批/驳回项）")
+    sp_apply.add_argument("input", type=Path, help="筛查结果 CSV 或 JSON 文件路径")
+    sp_apply.add_argument("--force", action="store_true", help="强制覆盖已有 approved/rejected/synced/skipped 状态")
+    sp_apply.add_argument("--dry-run", action="store_true", help="仅统计预计变更，不实际写入数据库")
 
     sp_sem = sub.add_parser("semantic-check", help="对本地视频切片/图片目录执行静态AI插画与人物手持物品语义检测")
     sp_sem.add_argument("target", type=Path, help="本地 .mp4 视频文件或包含图片的目录")
@@ -130,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rescore.add_argument("--include-pending", action="store_true", help="同时对现有 pending_review 频道应用最新排除规则")
     sp_rescore.add_argument("--recheck-thumbs", action="store_true", help="按最新人脸出镜阈值离线重判已存的 3 帧人脸统计")
 
-    sp_xexp = sub.add_parser("export-xlsx", help="导出纯新增通过的双表 Excel（多人对话 / 物体交互，自动去重历史导出/源表/已采切片）")
+    sp_xexp = sub.add_parser("export-xlsx", help="导出纯新增且 sidx 实测通过的双表 Excel（多人对话 / 物体交互，自动去重历史导出/源表/已采切片）")
     sp_xexp.add_argument("--output", type=Path, default=None, help="输出 xlsx 路径（默认 data/exports/YYYY-MM-DD/纯新增通过_YYYYMMDD_HHMM.xlsx）")
     sp_xexp.add_argument("--exclude-xlsx", type=Path, action="append", default=[], help="要排除的旧导出/主表 xlsx（可多次传入）")
     sp_xexp.add_argument("--no-exclude-history", action="store_true", help="不自动排除 导出历史台账.csv 与 data/exports/ 下历史导出表")
@@ -138,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_xexp.add_argument("--history-csv", type=Path, default=None, help="自定义导出历史台账 CSV 路径（默认 data/exports/导出历史台账.csv）")
     sp_xexp.add_argument("--include-review-sheets", action="store_true", help="附加边缘候选与已剔除工作表（默认仅输出通过的多人对话与物体交互双表）")
     sp_xexp.add_argument("--no-archive", action="store_true", help="不自动将同日目录中的旧导出文件移入 过程备份/")
+    sp_xexp.add_argument("--no-writeback", action="store_true", help="导出通过频道后不自动将其 state 回写为 approved")
+    sp_xexp.add_argument("--allow-unverified", action="store_true", help="允许导出仅过3帧预筛、未跑sidx验证的频道（默认严禁，仅导出 visual_status=pass）")
     sp_xexp.add_argument("--no-exclude-sample-clips", action="store_true")
     sp_imp = sub.add_parser("import-clips", help="将已下载切片目录的 manifest.json 写入 sample_clips 表")
     sp_imp.add_argument("manifest", type=Path, help="manifest.json 路径")
@@ -284,6 +298,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             _print_stats(db)
             return 0
+        if args.command == "apply-screen":
+            import csv
+
+            inp = Path(args.input)
+            if inp.suffix.lower() == ".json":
+                payload = json.loads(inp.read_text(encoding="utf-8"))
+                recs = payload["items"] if isinstance(payload, dict) and "items" in payload else payload
+            else:
+                with inp.open("r", encoding="utf-8-sig", newline="") as fh:
+                    recs = list(csv.DictReader(fh))
+            res = apply_screen_decisions(db, recs, force=bool(args.force), dry_run=bool(args.dry_run))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_stats(db)
+            return 0
         if args.command == "export-xlsx":
             now = datetime.now()
             day_dir = now.strftime("%Y-%m-%d")
@@ -306,10 +334,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exclude_exports_dir=exports_root,
                 history_csv_path=history_csv,
                 append_history=not args.no_update_history,
+                writeback_db=not args.no_writeback,
                 exclude_source_xlsx=cfg.source_xlsx_path,
                 exclude_links_db_path=cfg.links_db_path,
                 exclude_sample_clips=not args.no_exclude_sample_clips,
                 include_review_sheets=bool(args.include_review_sheets),
+                require_visual_pass=not args.allow_unverified,
             )
             archived: list[str] = []
             if managed_output and not args.no_archive:
@@ -511,6 +541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     segs_per_window=args.segs_per_window,
                     stop_after_clean=args.stop_after_clean,
                     enable_semantic=not args.no_semantic,
+                    auto_update_state=not args.no_writeback,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.command == "run-batch":
