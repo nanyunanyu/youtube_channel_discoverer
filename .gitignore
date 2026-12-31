@@ -1,5 +1,6 @@
-# Runtime data, local SQLite DBs, thumbnails, and exported spreadsheets
+# Runtime data, local SQLite DBs, thumbnails, model weights, and exported spreadsheets
 data/
+models/
 *.db
 *.db-wal
 *.db-shm

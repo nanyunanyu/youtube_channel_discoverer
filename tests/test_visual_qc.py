@@ -377,3 +377,36 @@ def test_object_interaction_clear_face_rules():
         min_face_sharpness=th.obj_min_face_sharpness,
     )
     assert sum(1 for b in res_pan if b.is_foreground) == 0
+
+
+def test_measure_face_motion_catches_ken_burns_static_illustration():
+    from youtube_channel_discoverer.visual_qc import measure_face_motion
+
+    # Textured static portrait warped with a slow smooth Ken Burns zoom (~1.5%/sec)
+    canvas = _textured_bg(w=640, h=360, seed=77)
+    cv2.rectangle(canvas, (220, 90), (340, 220), (200, 175, 160), -1)
+    cv2.rectangle(canvas, (245, 125), (270, 145), (40, 40, 45), -1)
+    cv2.rectangle(canvas, (290, 125), (315, 145), (40, 40, 45), -1)
+    cv2.rectangle(canvas, (255, 175), (305, 190), (140, 75, 75), -1)
+
+    frames_kb = []
+    fg_map = {}
+    for i in range(60):
+        # Smooth crop shrinkage + tiny pan simulating slow Ken Burns on a frozen AI illustration
+        zoom = 1.0 + 0.0018 * i
+        cw, ch = int(round(480 / zoom)), int(round(270 / zoom))
+        x0 = 40 + int(round(i * 0.25))
+        y0 = 25 + int(round(i * 0.12))
+        crop = cv2.resize(canvas[y0 : y0 + ch, x0 : x0 + cw], (480, 270), interpolation=cv2.INTER_LINEAR)
+        frames_kb.append(crop)
+        if i % 5 == 0:
+            fx = (220 - x0) * (480.0 / cw)
+            fy = (90 - y0) * (270.0 / ch)
+            fw = 120 * (480.0 / cw)
+            fh = 130 * (270.0 / ch)
+            fg_map[i] = [(fx, fy, fw, fh)]
+
+    mad, act, is_static = measure_face_motion(frames_kb, fg_map)
+    assert is_static is True, f"Ken Burns static illustration slipped through: mad={mad:.3f}, act={act:.4f}"
+    assert mad < 1.6
+

@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import webbrowser
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1778,11 +1779,12 @@ def make_review_handler(
                 filters.pop("limit", None)
                 filters.pop("offset", None)
                 csv_bytes = export_candidates_csv_bytes(db, **filters)
+                ts = datetime.now().strftime("%Y%m%d_%H%M")
                 self._send(
                     HTTPStatus.OK,
                     csv_bytes,
                     "text/csv; charset=utf-8",
-                    extra={"Content-Disposition": "attachment; filename=discovered_channels.csv"},
+                    extra={"Content-Disposition": f"attachment; filename=discovered_channels_{ts}.csv"},
                 )
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})

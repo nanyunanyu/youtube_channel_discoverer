@@ -101,8 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_thumb.add_argument("--max-videos", type=int, default=3)
     sp_thumb.add_argument("--workers", type=int, default=4)
     sp_thumb.add_argument("--include-rejected", action="store_true")
+    sp_thumb.add_argument("--no-semantic", action="store_true", help="跳过本地 SigLIP/YOLO11n-Pose 语义判定（AI插画/手持物品）")
 
-    sp_vis = sub.add_parser("visual-check", help="对候选频道做免整片下载的视觉初筛（无切镜/固定机位/前景人数）")
+    sp_vis = sub.add_parser("visual-check", help="对候选频道做免整片下载的视觉初筛（无切镜/固定机位/前景人数/AI插画/手持物品）")
     sp_vis.add_argument("--limit", type=int, default=20)
     sp_vis.add_argument("--all-enriched", action="store_true", help="不只筛 spec_pass 频道（会在同一 yt-dlp -J 里顺带回填 1080p/24fps）")
     sp_vis.add_argument("--require-thumb-pass", action="store_true", help="仅筛查 3 帧预筛通过(pass)的频道")
@@ -114,6 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_vis.add_argument("--windows", type=int, default=3)
     sp_vis.add_argument("--segs-per-window", type=int, default=3)
     sp_vis.add_argument("--stop-after-clean", type=int, default=1, help="找到第 N 段 >=5s 达标段即提前结束（默认 1，传 0 扫完所有窗口）")
+    sp_vis.add_argument("--no-semantic", action="store_true", help="跳过本地 SigLIP/YOLO11n-Pose 语义判定（AI插画/手持物品）")
+
+    sp_sem = sub.add_parser("semantic-check", help="对本地视频切片/图片目录执行静态AI插画与人物手持物品语义检测")
+    sp_sem.add_argument("target", type=Path, help="本地 .mp4 视频文件或包含图片的目录")
+    sp_sem.add_argument("--kind", choices=("conversation", "object_interaction"), default="object_interaction")
+    sp_sem.add_argument("--duration", type=float, default=15.0, help="视频抽检时长（秒，0 表示整段）")
 
     sp_sync = sub.add_parser("sync", help="将已批准（中/英）和人工排除项同步到 8767")
     sp_sync.add_argument("--dry-run", action="store_true")
@@ -123,9 +130,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rescore.add_argument("--include-pending", action="store_true", help="同时对现有 pending_review 频道应用最新排除规则")
     sp_rescore.add_argument("--recheck-thumbs", action="store_true", help="按最新人脸出镜阈值离线重判已存的 3 帧人脸统计")
 
-    sp_xexp = sub.add_parser("export-xlsx", help="导出带时间戳的 3 表格式 Excel（自动去重已有表格/源表/已采切片）")
-    sp_xexp.add_argument("--output", type=Path, default=None, help="输出 xlsx 路径（默认 data/discovered_channels_export_YYYYMMDD_HHMMSS.xlsx）")
-    sp_xexp.add_argument("--exclude-xlsx", type=Path, action="append", default=[], help="要排除的旧导出 xlsx（可多次传入）")
+    sp_xexp = sub.add_parser("export-xlsx", help="导出纯新增通过的双表 Excel（多人对话 / 物体交互，自动去重历史导出/源表/已采切片）")
+    sp_xexp.add_argument("--output", type=Path, default=None, help="输出 xlsx 路径（默认 data/exports/YYYY-MM-DD/纯新增通过_YYYYMMDD_HHMM.xlsx）")
+    sp_xexp.add_argument("--exclude-xlsx", type=Path, action="append", default=[], help="要排除的旧导出/主表 xlsx（可多次传入）")
+    sp_xexp.add_argument("--no-exclude-history", action="store_true", help="不自动排除 导出历史台账.csv 与 data/exports/ 下历史导出表")
+    sp_xexp.add_argument("--no-update-history", action="store_true", help="本次导出不追加写入 导出历史台账.csv")
+    sp_xexp.add_argument("--history-csv", type=Path, default=None, help="自定义导出历史台账 CSV 路径（默认 data/exports/导出历史台账.csv）")
+    sp_xexp.add_argument("--include-review-sheets", action="store_true", help="附加边缘候选与已剔除工作表（默认仅输出通过的多人对话与物体交互双表）")
+    sp_xexp.add_argument("--no-archive", action="store_true", help="不自动将同日目录中的旧导出文件移入 过程备份/")
     sp_xexp.add_argument("--no-exclude-sample-clips", action="store_true")
     sp_imp = sub.add_parser("import-clips", help="将已下载切片目录的 manifest.json 写入 sample_clips 表")
     sp_imp.add_argument("manifest", type=Path, help="manifest.json 路径")
@@ -273,16 +285,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _print_stats(db)
             return 0
         if args.command == "export-xlsx":
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_p = args.output or (WORKSPACE_DIR / "data" / f"discovered_channels_export_{ts}.xlsx")
+            now = datetime.now()
+            day_dir = now.strftime("%Y-%m-%d")
+            ts = now.strftime("%Y%m%d_%H%M")
+            managed_output = args.output is None
+            if managed_output:
+                out_dir = WORKSPACE_DIR / "data" / "exports" / day_dir
+                out_p = out_dir / f"纯新增通过_{ts}.xlsx"
+                if out_p.exists():
+                    out_p = out_dir / f"纯新增通过_{now.strftime('%Y%m%d_%H%M%S')}.xlsx"
+            else:
+                out_p = args.output
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            exports_root = None if args.no_exclude_history else (WORKSPACE_DIR / "data" / "exports")
+            history_csv = None if args.no_exclude_history else (args.history_csv or (WORKSPACE_DIR / "data" / "exports" / "导出历史台账.csv"))
             res = export_channels_xlsx(
                 db,
                 out_p,
                 exclude_xlsx_paths=list(args.exclude_xlsx or []),
+                exclude_exports_dir=exports_root,
+                history_csv_path=history_csv,
+                append_history=not args.no_update_history,
                 exclude_source_xlsx=cfg.source_xlsx_path,
                 exclude_links_db_path=cfg.links_db_path,
                 exclude_sample_clips=not args.no_exclude_sample_clips,
+                include_review_sheets=bool(args.include_review_sheets),
             )
+            archived: list[str] = []
+            if managed_output and not args.no_archive:
+                backup_dir = out_p.parent / "过程备份"
+                for old in sorted(out_p.parent.iterdir()):
+                    if not old.is_file() or old.resolve() == out_p.resolve() or old.name == ".DS_Store":
+                        continue
+                    if old.suffix.lower() not in {".xlsx", ".csv"}:
+                        continue
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    dst = backup_dir / old.name
+                    if dst.exists():
+                        dst = backup_dir / f"{old.stem}_{now.strftime('%H%M%S')}{old.suffix}"
+                    old.rename(dst)
+                    archived.append(old.name)
+            res["archived"] = archived
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.command == "sync":
@@ -312,6 +355,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[导出] 已写入 {args.output}")
             return 0
 
+        if args.command == "semantic-check":
+            import cv2
+            from .semantic_qc import aggregate_semantic_results, get_default_semantic_analyzer
+            from .visual_qc import YuNetDetector, analyze_local_video_visual, count_foreground_faces
+
+            tgt = Path(args.target)
+            sem = get_default_semantic_analyzer()
+            det = YuNetDetector()
+            if tgt.is_dir():
+                imgs = []
+                fboxes = []
+                names = []
+                for p in sorted(tgt.iterdir()):
+                    if p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+                        continue
+                    im = cv2.imread(str(p))
+                    if im is None:
+                        continue
+                    imgs.append(im)
+                    names.append(p.name)
+                    fboxes.append([(b.x, b.y, b.w, b.h) for b in count_foreground_faces(im, det) if b.is_foreground])
+                per = sem.analyze_frames(
+                    imgs,
+                    face_boxes_per_frame=fboxes,
+                    check_ai=True,
+                    check_hand_object=(args.kind == "object_interaction"),
+                )
+                agg = aggregate_semantic_results(per, target_kind=args.kind, is_thumb_screen=True)
+                out = {
+                    "target": str(tgt),
+                    "kind": args.kind,
+                    "summary": agg.as_dict(),
+                    "files": [{"file": nm, **fr.as_dict()} for nm, fr in zip(names, per)],
+                }
+            else:
+                wres = analyze_local_video_visual(
+                    tgt,
+                    target_kind=args.kind,
+                    start_sec=0.0,
+                    duration_sec=args.duration,
+                    detector=det,
+                    semantic_analyzer=sem,
+                )
+                out = {
+                    "target": str(tgt),
+                    "kind": args.kind,
+                    "duration_sec": round(wres.duration_sec, 2),
+                    "cuts": len(wres.cut_times),
+                    "clean_segments_count": wres.clean_segments_count,
+                    "clean_seconds_total": round(wres.clean_seconds_total, 2),
+                    "label": wres.best_frame_label,
+                    "segments": [s.as_dict() for s in wres.uncut_segments],
+                }
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "thumb-screen":
             res = run_thumb_screen(
                 db,
@@ -323,6 +421,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_videos=args.max_videos,
                 workers=args.workers,
                 only_pending_review=not args.include_rejected,
+                enable_semantic=not args.no_semantic,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             _print_stats(db)
@@ -411,6 +510,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     num_windows=args.windows,
                     segs_per_window=args.segs_per_window,
                     stop_after_clean=args.stop_after_clean,
+                    enable_semantic=not args.no_semantic,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             elif args.command == "run-batch":

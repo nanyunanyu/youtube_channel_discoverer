@@ -6,9 +6,10 @@ import csv
 import io
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -339,7 +340,7 @@ def export_candidates_json(db: DiscoveryDB, path: Path, **filters: Any) -> Path:
 
 
 def _norm_channel_url(url: str) -> str:
-    u = str(url or "").strip().rstrip("/")
+    u = unquote(str(url or "").strip()).rstrip("/")
     if u.endswith("/videos"):
         u = u[:-7]
     return u.lower()
@@ -376,11 +377,16 @@ def export_channels_xlsx(
     output_path: Path,
     *,
     exclude_xlsx_paths: Sequence[Path] = (),
+    exclude_exports_dir: Optional[Path] = None,
+    history_csv_path: Optional[Path] = None,
+    append_history: bool = True,
+    history_batch_label: str = "",
     exclude_source_xlsx: Optional[Path] = None,
     exclude_links_db_path: Optional[Path] = None,
     exclude_sample_clips: bool = True,
+    include_review_sheets: bool = False,
 ) -> dict[str, Any]:
-    """Export 3-sheet styled Excel workbook (工作表1 / 边缘候选 / 已剔除) deduplicated against prior exports."""
+    """Export clean 2-sheet styled Excel workbook (多人对话 / 物体交互) deduplicated against prior exports."""
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -388,7 +394,7 @@ def export_channels_xlsx(
     handle_to_cid: dict[str, str] = {}
     cid_to_handle: dict[str, str] = {}
     for r in all_rows:
-        h = str(r.get("handle") or "").strip().lstrip("@").lower()
+        h = unquote(str(r.get("handle") or "").strip()).lstrip("@").lower()
         cid = str(r.get("channel_id") or "").strip().lower()
         if h and cid:
             handle_to_cid[h] = cid
@@ -413,11 +419,29 @@ def export_channels_xlsx(
                     ids.add(f"h:{cid_to_handle[c]}")
         return ids
 
+    dest = Path(output_path)
+    xlsx_to_exclude: list[Path] = [Path(p) for p in exclude_xlsx_paths]
+    if exclude_source_xlsx:
+        xlsx_to_exclude.append(Path(exclude_source_xlsx))
+    if exclude_exports_dir and Path(exclude_exports_dir).is_dir():
+        dest_resolved = dest.resolve()
+        for p in sorted(Path(exclude_exports_dir).rglob("*.xlsx")):
+            try:
+                if p.resolve() == dest_resolved:
+                    continue
+            except OSError:
+                pass
+            xlsx_to_exclude.append(p)
+
     prior_ids: set[str] = set()
-    for xp in (*exclude_xlsx_paths, *([exclude_source_xlsx] if exclude_source_xlsx else [])):
-        p = Path(xp)
+    seen_xp: set[Path] = set()
+    for p in xlsx_to_exclude:
         if not p.is_file():
             continue
+        rp = p.resolve()
+        if rp in seen_xp:
+            continue
+        seen_xp.add(rp)
         xwb = openpyxl.load_workbook(p, read_only=True)
         try:
             for sname in xwb.sheetnames:
@@ -427,6 +451,23 @@ def export_channels_xlsx(
                             prior_ids |= url_ids(val)
         finally:
             xwb.close()
+
+    if history_csv_path and Path(history_csv_path).is_file():
+        with Path(history_csv_path).open("r", encoding="utf-8-sig", newline="") as hf:
+            for hrow in csv.DictReader(hf):
+                hcid = str(hrow.get("channel_id") or "").strip().lower()
+                hh = unquote(str(hrow.get("handle") or "").strip()).lstrip("@").lower()
+                hurl = str(hrow.get("链接") or hrow.get("url") or "").strip()
+                if hcid:
+                    prior_ids.add(f"c:{hcid}")
+                    if hcid in cid_to_handle:
+                        prior_ids.add(f"h:{cid_to_handle[hcid]}")
+                if hh:
+                    prior_ids.add(f"h:{hh}")
+                    if hh in handle_to_cid:
+                        prior_ids.add(f"c:{handle_to_cid[hh]}")
+                if hurl and "youtube.com/" in hurl:
+                    prior_ids |= url_ids(hurl)
 
     if exclude_links_db_path and Path(exclude_links_db_path).is_file():
         for lr in load_links_db_records(Path(exclude_links_db_path)):
@@ -454,7 +495,9 @@ def export_channels_xlsx(
                 prior_ids |= url_ids(str(sr["channel_url"]))
 
     kind_map = {"conversation": "多人对话频道", "object_interaction": "物体交互频道"}
-    sheet1_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    conv_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    obj_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
+    ledger_meta_by_url: dict[str, tuple[str, str, str]] = {}
     sheet2_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
     sheet3_rows: list[tuple[tuple[int, int, float], str, str, str]] = []
     seen: set[str] = set()
@@ -464,7 +507,7 @@ def export_channels_xlsx(
         if int(ch.get("in_links_db") or 0) == 1:
             continue
         rids: set[str] = set()
-        h = str(ch.get("handle") or "").strip().lstrip("@").lower()
+        h = unquote(str(ch.get("handle") or "").strip()).lstrip("@").lower()
         cid = str(ch.get("channel_id") or "").strip().lower()
         if h:
             rids.add(f"h:{h}")
@@ -497,6 +540,7 @@ def export_channels_xlsx(
         score = float(ch.get("relevance_score") or 0.0)
         kind_ord = 0 if kind == "conversation" else 1
         niche = _classify_object_niche(kind, str(ch.get("title") or ""), ch.get("sample_titles") or [], str(ch.get("description") or ""))
+        conv_note = "固定多人主持" if "固定多人主持" in f"{vnote} {tnote}" else ""
 
         if state == "rejected":
             if any(tag in rej for tag in ("街头采访", "涉政", "缺乏明确物体", "手中无实物", "硬负向")):
@@ -508,11 +552,17 @@ def export_channels_xlsx(
 
         if vstat == "pass":
             seen |= rids
-            sheet1_rows.append(((kind_ord, 0, -score), kl, url, niche))
+            row_note = conv_note if kind == "conversation" else niche
+            ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""))
+            (conv_rows if kind == "conversation" else obj_rows).append(((0 if row_note == "固定多人主持" else 1, 0, -score), kl, url, row_note))
         elif tstat == "pass" and vstat != "fail":
             seen |= rids
-            note = f"{niche}；3帧预筛通过(待视觉抽检)" if niche else "3帧预筛通过(待视觉抽检)"
-            sheet1_rows.append(((kind_ord, 1, -score), kl, url, note))
+            if kind == "conversation":
+                row_note = conv_note
+            else:
+                row_note = f"{niche}；3帧预筛通过(待视觉抽检)" if niche else "3帧预筛通过(待视觉抽检)"
+            ledger_meta_by_url[url] = (str(ch.get("channel_id") or ""), f"@{h}" if h else "", str(ch.get("title") or ""))
+            (conv_rows if kind == "conversation" else obj_rows).append(((0 if row_note == "固定多人主持" else 1, 1, -score), kl, url, row_note))
         elif vstat == "borderline":
             seen |= rids
             note = f"{niche}；仅1段≥5s达标" if niche else "仅1段≥5s达标"
@@ -529,7 +579,8 @@ def export_channels_xlsx(
             seen |= rids
             sheet3_rows.append(((2, kind_ord, -score), kl, url, f"3帧预筛剔除({tnote[:42]})" if tnote else "3帧预筛剔除"))
 
-    sheet1_rows.sort(key=lambda x: x[0])
+    conv_rows.sort(key=lambda x: x[0])
+    obj_rows.sort(key=lambda x: x[0])
     sheet2_rows.sort(key=lambda x: x[0])
     sheet3_rows.sort(key=lambda x: x[0])
 
@@ -573,17 +624,48 @@ def export_channels_xlsx(
         ws.column_dimensions["B"].width = 58.0
         ws.column_dimensions["C"].width = 38.0
 
-    write_sheet("工作表1", sheet1_rows)
-    write_sheet("边缘候选", sheet2_rows)
-    write_sheet("已剔除(动画分屏PPT口播涉政等)", sheet3_rows)
+    write_sheet("多人对话", conv_rows)
+    write_sheet("物体交互", obj_rows)
+    if include_review_sheets:
+        write_sheet("边缘候选", sheet2_rows)
+        write_sheet("已剔除(动画分屏PPT口播涉政等)", sheet3_rows)
 
-    dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     wb.save(dest)
+
+    history_added = 0
+    if history_csv_path and append_history and (conv_rows or obj_rows):
+        hpath = Path(history_csv_path)
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        need_header = not hpath.is_file() or hpath.stat().st_size == 0
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        batch = history_batch_label or dest.stem
+        h_headers = ["channel_id", "handle", "类型", "链接", "备注", "首次导出时间", "来源批次", "频道名称"]
+        with hpath.open("a", encoding="utf-8-sig", newline="") as hf:
+            hw = csv.DictWriter(hf, fieldnames=h_headers)
+            if need_header:
+                hw.writeheader()
+            for _sk, kl, url, note in (*conv_rows, *obj_rows):
+                cid_v, h_v, title_v = ledger_meta_by_url.get(url, ("", "", ""))
+                hw.writerow({
+                    "channel_id": cid_v,
+                    "handle": h_v,
+                    "类型": kl,
+                    "链接": url,
+                    "备注": note,
+                    "首次导出时间": now_str,
+                    "来源批次": batch,
+                    "频道名称": title_v,
+                })
+                history_added += 1
+
     return {
         "output": str(dest),
         "skipped_prior": skipped_prior,
-        "sheet1": len(sheet1_rows),
+        "history_added": history_added,
+        "conversation": len(conv_rows),
+        "object_interaction": len(obj_rows),
+        "sheet1": len(conv_rows) + len(obj_rows),
         "sheet2": len(sheet2_rows),
         "sheet3": len(sheet3_rows),
     }

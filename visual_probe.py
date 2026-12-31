@@ -22,6 +22,7 @@ from youtube_tools.workflows.remote_screener import (
 )
 
 from .config import DiscoverConfig
+from .semantic_qc import SemanticAnalyzer
 from .visual_qc import (
     VisualThresholds,
     WindowVisualResult,
@@ -185,6 +186,7 @@ def probe_video_visual(
     segs_per_window: int = 3,
     stop_after_clean: int = 1,
     log: Callable[[str], None] = print,
+    semantic_analyzer: Optional[SemanticAnalyzer] = None,
 ) -> tuple[list[WindowVisualResult], Optional[dict[str, Any]]]:
     """Fetch up to num_windows contiguous sidx windows (~15s each) and analyze cuts/stability/faces.
 
@@ -227,6 +229,7 @@ def probe_video_visual(
             detector=detector,
             start_offset_sec=segs[0].start_sec,
             thresholds=thresholds,
+            semantic_analyzer=semantic_analyzer,
         )
         results.append(wres)
         clean_found += wres.clean_segments_count
@@ -258,6 +261,7 @@ def probe_channel_visual(
     segs_per_window: int = 3,
     stop_after_clean: int = 1,
     log: Callable[[str], None] = print,
+    semantic_analyzer: Optional[SemanticAnalyzer] = None,
 ) -> ChannelVisualSummary:
     """Probe up to 2 representative videos; stops early and passes once stop_after_clean segments found."""
     if not video_ids:
@@ -281,6 +285,7 @@ def probe_channel_visual(
                 segs_per_window=segs_per_window,
                 stop_after_clean=remaining,
                 log=log,
+                semantic_analyzer=semantic_analyzer,
             )
             if spec is not None and (best_spec is None or (spec.get("status") == "pass" and best_spec.get("status") != "pass")):
                 best_spec = spec
@@ -317,6 +322,15 @@ def probe_channel_visual(
     split_suspected = any(seg.split_screen_suspected for seg in all_segs)
     pip_suspected = any(seg.pip_suspected for seg in all_segs)
     static_avatar_suspected = any(seg.static_avatar_suspected for seg in all_segs)
+    ai_illustration_suspected = any(seg.ai_illustration_suspected for seg in all_segs)
+    no_hand_object_suspected = any(seg.no_hand_object_suspected for seg in all_segs)
+    coco_held_labels: list[str] = []
+    for seg in all_segs:
+        for lbl in seg.coco_held_labels:
+            if lbl not in coco_held_labels:
+                coco_held_labels.append(lbl)
+    hold_ratios = [seg.holding_object_ratio for seg in all_segs if seg.holding_object_ratio >= 0.0]
+    avg_hold_ratio = float(statistics.mean(hold_ratios)) if hold_ratios else -1.0
 
     # Channel verdict: finding >= 1 clean >=5s uncut static segment with valid person count passes!
     if clean_cnt >= 1:
@@ -336,6 +350,9 @@ def probe_channel_visual(
     # Build concise Chinese reason/note
     if status == "pass":
         note = f"达标：{clean_cnt}段≥5s({clean_sec:.0f}s/{sampled_sec:.0f}s，均稳{avg_static:.0f})"
+        if target_kind == "object_interaction" and avg_hold_ratio >= 0.0:
+            lbl_txt = f"[{','.join(coco_held_labels[:3])}]" if coco_held_labels else ""
+            note += f"，手持{avg_hold_ratio:.0%}{lbl_txt}"
     elif status == "borderline":
         note = f"边缘：仅1段≥5s达标({clean_sec:.0f}s/{sampled_sec:.0f}s，均稳{avg_static:.0f})"
     else:
@@ -345,10 +362,14 @@ def probe_channel_visual(
         else:
             if not any(s.stability.is_static for s in all_segs):
                 reasons.append(f"机位不稳(均稳{avg_static:.0f})")
-            if not any(s.person_ok for s in all_segs):
-                if static_avatar_suspected:
-                    reasons.append("静止动画/插画")
-                elif target_kind == "object_interaction" and ratio_eq0 >= 0.70:
+            if ai_illustration_suspected:
+                reasons.append("AI插画/非真人画面")
+            if static_avatar_suspected:
+                reasons.append("静止动画/插画")
+            if target_kind == "object_interaction" and no_hand_object_suspected and not any(s.person_ok for s in all_segs):
+                reasons.append("未见手持物品")
+            elif not any(s.person_ok for s in all_segs) and not ai_illustration_suspected and not static_avatar_suspected:
+                if target_kind == "object_interaction" and ratio_eq0 >= 0.70:
                     reasons.append(f"pov_no_face(0人脸{ratio_eq0:.0%})")
                 elif target_kind == "conversation":
                     reasons.append(f"人数不足(≥2人仅{ratio_ge2:.0%})")
@@ -397,6 +418,10 @@ def probe_channel_visual(
         "split_screen_suspected": split_suspected,
         "pip_suspected": pip_suspected,
         "static_avatar_suspected": static_avatar_suspected,
+        "ai_illustration_suspected": ai_illustration_suspected,
+        "no_hand_object_suspected": no_hand_object_suspected,
+        "holding_object_ratio": round(avg_hold_ratio, 3) if avg_hold_ratio >= 0.0 else -1.0,
+        "coco_held_labels": coco_held_labels[:8],
         "uncut_segments": len(all_segs),
         "clean_ratio": round(clean_ratio, 3),
     }

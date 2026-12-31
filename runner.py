@@ -11,6 +11,7 @@ from .scoring import is_likely_short, score_channel, score_video_for_queue
 from .sync_client import load_keywords_md, load_links_db_records, load_source_xlsx
 from .thumb_screen import _make_cdn_session, evaluate_thumb_counts, screen_channel_thumbnails
 from .visual_probe import probe_channel_visual
+from .semantic_qc import AggregateSemanticResult, get_default_semantic_analyzer, semantic_models_available
 from .visual_qc import VisualThresholds, YuNetDetector
 from .youtube_client import CircuitBreakError, YouTubeDiscoveryClient
 
@@ -779,9 +780,10 @@ def run_thumb_screen(
     workers: int = 4,
     only_pending_review: bool = True,
     thresholds: VisualThresholds = VisualThresholds(),
+    enable_semantic: bool = True,
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
-    """Ultra-fast Tier-2.5 face visibility pre-screen via i.ytimg.com hq1/hq2/hq3.jpg."""
+    """Ultra-fast Tier-2.5 face visibility + optional semantic (AI illustration & hand-object) pre-screen."""
     targets = db.list_channels_for_thumb_screen(
         limit=limit,
         force=force,
@@ -794,6 +796,12 @@ def run_thumb_screen(
         log("[3帧预筛] 没有符合条件的待检频道")
         return totals
 
+    sem = None
+    if enable_semantic and semantic_models_available():
+        sem = get_default_semantic_analyzer()
+        log("[3帧预筛] 已启用本地语义质检 (AI插画判定 + 物体交互手持物品判定)")
+    elif enable_semantic:
+        log("[3帧预筛] 未检测到本地 SigLIP 模型权重，仅执行人脸预筛")
 
     detector = YuNetDetector(score_thresh=thresholds.face_score_thresh)
     with _make_cdn_session(config, pool_size=max(12, workers * 2)) as cdn_session:
@@ -818,6 +826,8 @@ def run_thumb_screen(
                 min_face_height_ratio=thresholds.min_face_height_ratio,
                 rel_max_face_ratio=thresholds.rel_max_face_ratio,
                 session=cdn_session,
+                semantic_analyzer=sem,
+                semantic_thresholds=thresholds.semantic_thresholds,
             )
             db.save_channel_thumb_screen(
                 ckey,
@@ -850,9 +860,10 @@ def run_visual_check(
     segs_per_window: int = 3,
     stop_after_clean: int = 1,
     thresholds: VisualThresholds = VisualThresholds(),
+    enable_semantic: bool = True,
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
-    """Run remote sidx visual QC (cuts, camera stability, foreground faces) on candidate channels."""
+    """Run remote sidx visual QC (cuts, camera stability, faces, AI illustration, hand-object) on candidates."""
     targets = db.list_channels_for_visual_check(
         limit=limit,
         only_spec_pass=only_spec_pass,
@@ -868,6 +879,12 @@ def run_visual_check(
         log("[视觉] 没有符合条件的待检频道")
         return totals
 
+    sem = None
+    if enable_semantic and semantic_models_available():
+        sem = get_default_semantic_analyzer()
+        log("[视觉] 已启用本地语义质检 (AI插画判定 + 物体交互手持物品判定)")
+    elif enable_semantic:
+        log("[视觉] 未检测到本地 SigLIP 模型权重，仅执行基础视觉质检")
 
     detector = YuNetDetector(score_thresh=thresholds.face_score_thresh)
     for ch in targets:
@@ -895,6 +912,7 @@ def run_visual_check(
             segs_per_window=segs_per_window,
             stop_after_clean=stop_after_clean,
             log=log,
+            semantic_analyzer=sem,
         )
         if summary.spec_meta is not None and ch.get("spec_check_status") in ("unknown", "", None):
             sm = summary.spec_meta
@@ -1033,7 +1051,31 @@ def rescore_rejected_channels(
             if isinstance(fcs, list) and fcs:
                 old_tstat = str(ch.get("thumb_screen_status") or "unknown")
                 split_flag = bool(ts_obj.get("split_screen_suspected"))
-                new_tstat, new_tnote = evaluate_thumb_counts([int(x) for x in fcs], res.content_kind, split_suspected=split_flag)
+                sem_obj = None
+                raw_sem = ts_obj.get("semantic")
+                if isinstance(raw_sem, dict) and int(raw_sem.get("sample_count") or 0) > 0:
+                    sem_obj = AggregateSemanticResult(
+                        sample_count=int(raw_sem.get("sample_count") or 0),
+                        ai_frame_prob_mean=float(raw_sem.get("ai_frame_prob_mean") or 0.0),
+                        ai_frame_prob_max=float(raw_sem.get("ai_frame_prob_max") or 0.0),
+                        ai_face_prob_max=float(raw_sem.get("ai_face_prob_max") or 0.0),
+                        ai_suspected_ratio=float(raw_sem.get("ai_suspected_ratio") or 0.0),
+                        ai_illustration_suspected=bool(raw_sem.get("ai_illustration_suspected")),
+                        hands_visible_ratio=float(raw_sem.get("hands_visible_ratio") or 0.0),
+                        hand_hold_prob_mean=float(raw_sem.get("hand_hold_prob_mean") or 0.0),
+                        person_hold_prob_mean=float(raw_sem.get("person_hold_prob_mean") or 0.0),
+                        combined_hold_score_mean=float(raw_sem.get("combined_hold_score_mean") or 0.0),
+                        holding_object_ratio=float(raw_sem.get("holding_object_ratio") or 0.0),
+                        holding_object_ok=bool(raw_sem.get("holding_object_ok", True)),
+                        no_hand_object_suspected=bool(raw_sem.get("no_hand_object_suspected")),
+                        coco_held_labels=list(raw_sem.get("coco_held_labels") or []),
+                    )
+                new_tstat, new_tnote = evaluate_thumb_counts(
+                    [int(x) for x in fcs],
+                    res.content_kind,
+                    split_suspected=split_flag,
+                    semantic=sem_obj,
+                )
                 totals["thumbs_rechecked"] += 1
                 if new_tstat != old_tstat or new_tnote != str(ch.get("thumb_screen_note") or ""):
                     db.save_channel_thumb_screen(ch["canonical_key"], status=new_tstat, face_summary=ts_obj, note=new_tnote)

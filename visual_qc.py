@@ -19,6 +19,13 @@ import cv2
 import numpy as np
 
 from . import WORKSPACE_DIR
+from .semantic_qc import (
+    SemanticAnalyzer,
+    SemanticThresholds,
+    aggregate_semantic_results,
+    get_default_semantic_analyzer,
+    semantic_models_available,
+)
 
 DEFAULT_YUNET_MODEL = WORKSPACE_DIR / "face_dedup" / "models" / "face_detection_yunet_2023mar.onnx"
 
@@ -72,9 +79,13 @@ class VisualThresholds:
     face_motion_pixel_diff: float = 6.0
     min_face_motion_pairs: int = 3
 
-    # Hard rejection toggles for split-screen & corner Picture-in-Picture (PiP) overlays
+    # Hard rejection toggles for split-screen, corner PiP, AI illustrations & empty-handed object_interaction
     fail_on_split_screen: bool = True
     fail_on_pip: bool = True
+    fail_on_ai_illustration: bool = True
+    fail_on_no_hand_object: bool = True
+    semantic_sample_count: int = 5
+    semantic_thresholds: SemanticThresholds = field(default_factory=SemanticThresholds)
 
 
 @dataclass
@@ -124,6 +135,17 @@ class SegmentVisualResult:
     face_motion_active: float = -1.0
     static_avatar_suspected: bool = False
     pip_suspected: bool = False
+    ai_frame_prob_max: float = -1.0
+    ai_face_prob_max: float = -1.0
+    ai_suspected_ratio: float = -1.0
+    ai_illustration_suspected: bool = False
+    hands_visible_ratio: float = -1.0
+    hand_hold_prob_mean: float = -1.0
+    person_hold_prob_mean: float = -1.0
+    combined_hold_score_mean: float = -1.0
+    holding_object_ratio: float = -1.0
+    no_hand_object_suspected: bool = False
+    coco_held_labels: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +165,17 @@ class SegmentVisualResult:
             "face_motion_mad": round(self.face_motion_mad, 3),
             "face_motion_active": round(self.face_motion_active, 4),
             "static_avatar_suspected": self.static_avatar_suspected,
+            "ai_frame_prob_max": round(self.ai_frame_prob_max, 3),
+            "ai_face_prob_max": round(self.ai_face_prob_max, 3),
+            "ai_suspected_ratio": round(self.ai_suspected_ratio, 3),
+            "ai_illustration_suspected": self.ai_illustration_suspected,
+            "hands_visible_ratio": round(self.hands_visible_ratio, 3),
+            "hand_hold_prob_mean": round(self.hand_hold_prob_mean, 3),
+            "person_hold_prob_mean": round(self.person_hold_prob_mean, 3),
+            "combined_hold_score_mean": round(self.combined_hold_score_mean, 3),
+            "holding_object_ratio": round(self.holding_object_ratio, 3),
+            "no_hand_object_suspected": self.no_hand_object_suspected,
+            "coco_held_labels": list(self.coco_held_labels),
             "passed": self.passed,
         }
 
@@ -836,16 +869,62 @@ def detect_pip_overlay(
     return False
 
 
+def _estimate_global_affine(
+    prev_gray_u8: np.ndarray,
+    curr_gray_u8: np.ndarray,
+    mask: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Return 2x3 RANSAC similarity matrix mapping prev->curr, or None."""
+    pts = cv2.goodFeaturesToTrack(
+        prev_gray_u8,
+        maxCorners=140,
+        qualityLevel=0.015,
+        minDistance=10,
+        blockSize=5,
+        mask=mask,
+    )
+    if pts is None or len(pts) < 12:
+        return None
+    nxt, status, _err = cv2.calcOpticalFlowPyrLK(
+        prev_gray_u8,
+        curr_gray_u8,
+        pts,
+        None,
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
+    )
+    if nxt is None or status is None:
+        return None
+    good_prev = pts[status.ravel() == 1]
+    good_curr = nxt[status.ravel() == 1]
+    if len(good_prev) < 8:
+        return None
+    mat, inliers = cv2.estimateAffinePartial2D(
+        good_prev,
+        good_curr,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=2.5,
+        maxIters=200,
+    )
+    if mat is None or inliers is None:
+        return None
+    scale = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
+    if not (math.isfinite(scale) and 0.5 <= scale <= 2.0):
+        return None
+    return mat
+
+
 def measure_face_motion(
     frames: Sequence[np.ndarray],
     fg_boxes_by_idx: dict[int, list[tuple[float, float, float, float]]],
     *,
     thresholds: VisualThresholds = VisualThresholds(),
 ) -> tuple[float, float, bool]:
-    """Measure temporal pixel motion inside foreground face ROIs over ~0.5s gaps.
+    """Measure affine-compensated temporal pixel motion inside foreground face ROIs over ~0.5s gaps.
 
     Detects frozen 2D cartoon / AI static illustration podcasts and static PPT portraits
-    where background stability scores 100 yet faces show virtually zero real movement.
+    (including slow Ken Burns zoom/pan warps) where faces exhibit virtually zero real non-rigid motion.
     Returns (mad_p75, active_ratio_p75, static_avatar_suspected).
     """
     gap = max(1, int(round(thresholds.decode_fps * thresholds.face_motion_gap_sec)))
@@ -854,13 +933,13 @@ def measure_face_motion(
 
     mads: list[float] = []
     actives: list[float] = []
-    gray_cache: dict[int, np.ndarray] = {}
+    gray_u8_cache: dict[int, np.ndarray] = {}
 
-    def _get_gray(idx: int) -> np.ndarray:
-        g = gray_cache.get(idx)
+    def _get_gray_u8(idx: int) -> np.ndarray:
+        g = gray_u8_cache.get(idx)
         if g is None:
-            g = cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY).astype(np.float32)
-            gray_cache[idx] = g
+            g = cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY)
+            gray_u8_cache[idx] = g
         return g
 
     for i in sorted(fg_boxes_by_idx.keys()):
@@ -870,18 +949,54 @@ def measure_face_motion(
         boxes = fg_boxes_by_idx[i]
         if not boxes:
             continue
-        g0 = _get_gray(i)
-        g1 = _get_gray(j)
-        diff = np.abs(g1 - g0)
-        h, w = diff.shape
+        g0_u8 = _get_gray_u8(i)
+        g1_u8 = _get_gray_u8(j)
+        h, w = g0_u8.shape
+
+        # Compensate global camera pan/zoom so slow Ken Burns motion on a static illustration stays ~0.
+        bg_mask = _build_motion_mask((h, w), bottom_mask_ratio=thresholds.bottom_mask_ratio, face_boxes=boxes)
+        mat = _estimate_global_affine(g0_u8, g1_u8, bg_mask)
+        if mat is None:
+            sub_mask = _build_motion_mask((h, w), bottom_mask_ratio=thresholds.bottom_mask_ratio)
+            mat = _estimate_global_affine(g0_u8, g1_u8, sub_mask)
+
+        if mat is not None:
+            g1_aligned = cv2.warpAffine(
+                g1_u8,
+                mat,
+                (w, h),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            ).astype(np.float32)
+            valid_mask = cv2.warpAffine(
+                np.full((h, w), 255, dtype=np.uint8),
+                mat,
+                (w, h),
+                flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            ) > 127
+        else:
+            g1_aligned = g1_u8.astype(np.float32)
+            valid_mask = None
+
+        diff = np.abs(g1_aligned - g0_u8.astype(np.float32))
         for x, y, bw, bh in boxes:
             x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
             x1, y1 = min(w, int(round(x + bw))), min(h, int(round(y + bh)))
             roi = diff[y0:y1, x0:x1]
             if roi.size < 100:
                 continue
-            mads.append(float(np.mean(roi)))
-            actives.append(float(np.mean(roi > thresholds.face_motion_pixel_diff)))
+            if valid_mask is not None:
+                vm = valid_mask[y0:y1, x0:x1]
+                valid_vals = roi[vm]
+                if valid_vals.size < max(64, int(roi.size * 0.6)):
+                    continue
+            else:
+                valid_vals = roi
+            mads.append(float(np.mean(valid_vals)))
+            actives.append(float(np.mean(valid_vals > thresholds.face_motion_pixel_diff)))
 
     if len(mads) < thresholds.min_face_motion_pairs:
         return -1.0, -1.0, False
@@ -960,6 +1075,7 @@ def analyze_continuous_window(
     detector: YuNetDetector,
     start_offset_sec: float = 0.0,
     thresholds: VisualThresholds = VisualThresholds(),
+    semantic_analyzer: Optional[SemanticAnalyzer] = None,
 ) -> WindowVisualResult:
     """Analyze one continuous ~10-20s frame sequence for cuts, stability, and foreground faces."""
     if len(frames) < 3:
@@ -1035,10 +1151,77 @@ def analyze_continuous_window(
             person_note = f"static_avatar(人脸帧差{face_mad:.2f},活跃像素{face_active:.1%})"
         split_suspected = detect_split_screen(sub_frames)
         pip_suspected = detect_pip_overlay(sub_frames, fg_boxes_by_sample)
+
+        # Optional semantic checks: AI illustration / non-photorealistic avatar & hand-holding-object
+        ai_frame_prob_max = -1.0
+        ai_face_prob_max = -1.0
+        ai_suspected_ratio = -1.0
+        ai_suspected = False
+        hands_visible_ratio = -1.0
+        hand_hold_prob_mean = -1.0
+        person_hold_prob_mean = -1.0
+        combined_hold_score_mean = -1.0
+        holding_object_ratio = -1.0
+        no_hand_obj = False
+        coco_labels: list[str] = []
+
+        if semantic_analyzer is not None and sub_frames:
+            cand_idxs = sorted(fg_boxes_by_sample.keys()) or list(range(len(sub_frames)))
+            n_pick = max(1, min(thresholds.semantic_sample_count, len(cand_idxs)))
+            pick_pos = np.linspace(0, len(cand_idxs) - 1, num=n_pick, dtype=int)
+            sem_idxs = [cand_idxs[int(p)] for p in pick_pos]
+            sem_frames = [sub_frames[idx] for idx in sem_idxs]
+            sem_fboxes = [fg_boxes_by_sample.get(idx, []) for idx in sem_idxs]
+            sem_per = semantic_analyzer.analyze_frames(
+                sem_frames,
+                face_boxes_per_frame=sem_fboxes,
+                check_ai=True,
+                check_hand_object=(target_kind == "object_interaction"),
+                thresholds=thresholds.semantic_thresholds,
+            )
+            sem_agg = aggregate_semantic_results(
+                sem_per,
+                target_kind=target_kind,
+                is_thumb_screen=False,
+                thresholds=thresholds.semantic_thresholds,
+            )
+            ai_frame_prob_max = sem_agg.ai_frame_prob_max
+            ai_face_prob_max = sem_agg.ai_face_prob_max
+            ai_suspected_ratio = sem_agg.ai_suspected_ratio
+            ai_suspected = sem_agg.ai_illustration_suspected
+            if target_kind == "object_interaction":
+                hands_visible_ratio = sem_agg.hands_visible_ratio
+                hand_hold_prob_mean = sem_agg.hand_hold_prob_mean
+                person_hold_prob_mean = sem_agg.person_hold_prob_mean
+                combined_hold_score_mean = sem_agg.combined_hold_score_mean
+                holding_object_ratio = sem_agg.holding_object_ratio
+                no_hand_obj = sem_agg.no_hand_object_suspected
+                coco_labels = list(sem_agg.coco_held_labels)
+            if ai_suspected and thresholds.fail_on_ai_illustration:
+                person_ok = False
+                person_note = (
+                    f"ai_illustration(AI帧占比{ai_suspected_ratio:.0%},"
+                    f"整帧{ai_frame_prob_max:.2f},人脸{ai_face_prob_max:.2f})"
+                )
+            elif target_kind == "object_interaction" and no_hand_obj and thresholds.fail_on_no_hand_object:
+                person_ok = False
+                if hands_visible_ratio <= 0.0:
+                    person_note = f"no_hand_object(未见手部入镜,整帧分{person_hold_prob_mean:.2f})"
+                else:
+                    person_note = (
+                        f"no_hand_object(手持占比{holding_object_ratio:.0%},"
+                        f"手部{hand_hold_prob_mean:.2f},整帧{person_hold_prob_mean:.2f})"
+                    )
+            elif target_kind == "object_interaction" and person_ok and holding_object_ratio >= 0.0:
+                lbl_txt = f"[{','.join(coco_labels[:3])}]" if coco_labels else ""
+                person_note = f"{person_note};手持{holding_object_ratio:.0%}{lbl_txt}"
+
         passed = (
             stability.is_static
             and person_ok
             and (not static_avatar)
+            and (not (thresholds.fail_on_ai_illustration and ai_suspected))
+            and (not (thresholds.fail_on_no_hand_object and target_kind == "object_interaction" and no_hand_obj))
             and (not (thresholds.fail_on_split_screen and split_suspected))
             and (not (thresholds.fail_on_pip and pip_suspected))
         )
@@ -1062,6 +1245,17 @@ def analyze_continuous_window(
             face_motion_active=face_active,
             static_avatar_suspected=static_avatar,
             pip_suspected=pip_suspected,
+            ai_frame_prob_max=ai_frame_prob_max,
+            ai_face_prob_max=ai_face_prob_max,
+            ai_suspected_ratio=ai_suspected_ratio,
+            ai_illustration_suspected=ai_suspected,
+            hands_visible_ratio=hands_visible_ratio,
+            hand_hold_prob_mean=hand_hold_prob_mean,
+            person_hold_prob_mean=person_hold_prob_mean,
+            combined_hold_score_mean=combined_hold_score_mean,
+            holding_object_ratio=holding_object_ratio,
+            no_hand_object_suspected=no_hand_obj,
+            coco_held_labels=coco_labels,
         )
         segments.append(seg_res)
         if passed:
@@ -1078,6 +1272,10 @@ def analyze_continuous_window(
             tag = "OK"
         elif best_seg.static_avatar_suspected:
             tag = "STAT"
+        elif best_seg.ai_illustration_suspected:
+            tag = "AI"
+        elif best_seg.no_hand_object_suspected:
+            tag = "NOOBJ"
         elif best_seg.pip_suspected:
             tag = "PIP"
         elif best_seg.split_screen_suspected:
@@ -1130,9 +1328,14 @@ def analyze_local_video_visual(
     duration_sec: float = 15.0,
     detector: Optional[YuNetDetector] = None,
     thresholds: VisualThresholds = VisualThresholds(),
+    semantic_analyzer: Optional[SemanticAnalyzer] = None,
+    enable_semantic: bool = False,
 ) -> WindowVisualResult:
     """Entry point for reusing the exact same visual QC logic on local mp4 files/clips."""
     det = detector or YuNetDetector(score_thresh=thresholds.face_score_thresh)
+    sem = semantic_analyzer
+    if sem is None and enable_semantic and semantic_models_available():
+        sem = get_default_semantic_analyzer()
     frames, times = decode_video_window(
         video_path,
         start_sec=start_sec,
@@ -1147,4 +1350,5 @@ def analyze_local_video_visual(
         detector=det,
         start_offset_sec=start_sec,
         thresholds=thresholds,
+        semantic_analyzer=sem,
     )
